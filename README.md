@@ -1016,7 +1016,7 @@ Every env var lives in `.env.example`. Quick reference:
 | `NEXT_PUBLIC_STELLAR_HORIZON_URL` | frontend + agents        | Horizon. Same caveat as the RPC; x402 proof verification reads through it          |
 | `NEXT_PUBLIC_STELLAR_NETWORK` / `_NETWORK_PASSPHRASE` | frontend + agents | `testnet` / `Test SDF Network ; September 2015`. The passphrase is what a signature actually commits to |
 | `NEXT_PUBLIC_STELLAR_USDC_SAC_ID` | frontend + agents        | Circle Testnet USDC's Stellar Asset Contract id. **Derived** from the issuer (`stellar contract id asset`), never chosen |
-| `NEXT_PUBLIC_STELLAR_USDC_ISSUER` | frontend + agents        | Circle's official Testnet USDC issuer (`G…`); the SAC id is derived from it        |
+| `NEXT_PUBLIC_STELLAR_USDC_ISSUER` | frontend + agents        | USDC issuer (`G…`); falls back to Circle's Testnet issuer only on the Testnet passphrase and is required on mainnet/custom networks |
 | `STELLAR_PLATFORM_FEE_BPS` / `STELLAR_AGENT_OWNER_FEE_BPS` | deploy | Initial fee policy at `initialize`; default 200 / 0, and the 1000 bps cap is enforced there |
 | `X402_NETWORK`                    | paid endpoints           | CAIP-2 id; default `stellar:<NEXT_PUBLIC_STELLAR_NETWORK>`                          |
 | `X402_PAYMENT_MAX_AGE_MS`         | paid endpoints           | How old a Stellar payment proof may be; default `300000` (5 min)                    |
