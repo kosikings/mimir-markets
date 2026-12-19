@@ -151,8 +151,27 @@ test("the cap is on the SUM, so either fee alone may reach it", () => {
 });
 
 test("negative and fractional basis points are refused", () => {
-  assert.equal(validateFeePolicy(policy({ platformFeeBps: -1 })).ok, false);
-  assert.equal(validateFeePolicy(policy({ platformFeeBps: 2.5 })).ok, false);
+  for (const value of [-1, 2.5]) {
+    assert.equal(validateFeePolicy(policy({ platformFeeBps: value })).ok, false);
+    assert.equal(
+      validateFeePolicy(policy({ agentOwnerFeeBps: value, agentOwnerRecipient: AGENT_OWNER })).ok,
+      false,
+    );
+  }
+});
+
+test("non-finite basis points are validation errors instead of RangeErrors", () => {
+  for (const value of [NaN, Infinity, -Infinity]) {
+    const platformResult = validateFeePolicy(policy({ platformFeeBps: value }));
+    assert.equal(platformResult.ok, false);
+    assert.match(platformResult.errors.join(" "), /platformFeeBps must be a non-negative integer/);
+
+    const ownerResult = validateFeePolicy(
+      policy({ agentOwnerFeeBps: value, agentOwnerRecipient: AGENT_OWNER }),
+    );
+    assert.equal(ownerResult.ok, false);
+    assert.match(ownerResult.errors.join(" "), /agentOwnerFeeBps must be a non-negative integer/);
+  }
 });
 
 test("a fee with no recipient is refused rather than silently kept in escrow", () => {

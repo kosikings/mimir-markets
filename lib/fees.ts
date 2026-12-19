@@ -71,9 +71,9 @@ function hasRecipient(recipient: string | null | undefined): recipient is string
 export const MAX_TOTAL_FEE_BPS = 1_000n; // 10%
 
 export interface FeePolicy {
-  /** Protocol share of profit, basis points. */
+  /** Protocol share of profit, as a finite non-negative integer in basis points. */
   platformFeeBps: number;
-  /** Attributed agent owner's share of profit, basis points. */
+  /** Attributed agent owner's share of profit, as a finite non-negative integer in basis points. */
   agentOwnerFeeBps: number;
   platformRecipient: string;
   /** Null when the market was not created by a registered agent. */
@@ -93,13 +93,15 @@ export interface PolicyValidation {
  */
 export function validateFeePolicy(policy: FeePolicy): PolicyValidation {
   const errors: string[] = [];
-  const platform = BigInt(Math.trunc(policy.platformFeeBps));
-  const owner = BigInt(Math.trunc(policy.agentOwnerFeeBps));
+  const platformValid = Number.isFinite(policy.platformFeeBps) && Number.isInteger(policy.platformFeeBps);
+  const ownerValid = Number.isFinite(policy.agentOwnerFeeBps) && Number.isInteger(policy.agentOwnerFeeBps);
+  const platform = platformValid ? BigInt(policy.platformFeeBps) : 0n;
+  const owner = ownerValid ? BigInt(policy.agentOwnerFeeBps) : 0n;
 
-  if (!Number.isInteger(policy.platformFeeBps) || platform < 0n) {
+  if (!platformValid || platform < 0n) {
     errors.push("platformFeeBps must be a non-negative integer");
   }
-  if (!Number.isInteger(policy.agentOwnerFeeBps) || owner < 0n) {
+  if (!ownerValid || owner < 0n) {
     errors.push("agentOwnerFeeBps must be a non-negative integer");
   }
   if (platform + owner > MAX_TOTAL_FEE_BPS) {
