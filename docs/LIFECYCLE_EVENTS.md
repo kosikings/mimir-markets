@@ -11,6 +11,20 @@ Both `mimir-market` and `mimir-squad` contracts emit comprehensive lifecycle eve
 - **Safe agent operations**: Observable triggers for oracle workers and indexers
 - **Audit trail**: Complete history for reconciliation and incident response
 
+## Claim Revision
+
+Every market mutation event for a claim carries an explicit `revision` field (u32). The claim revision is a monotonically increasing counter that is incremented only after a successful state change to that claim. A rejected invocation (failed authorization, invalid lifecycle transition, insufficient escrow, etc.) leaves the revision and escrow unchanged.
+
+**Guarantees:**
+- A new claim starts at revision `0` at creation.
+- Each successful mutation (challenge, resolution, cancellation, deadline transition) increments the revision by exactly `1`.
+- Rejected or reverted invocations do not change the stored revision, state, or escrow.
+- Indexers can use `revision` to detect gaps and order events for the same claim without relying on ledger sequence alone.
+
+## Claim Transition History
+
+Events are not the only record of a claim's lifecycle. `mimir-market` also stores each successful transition (create, each challenge, resolve, cancel, deadline expiry) on chain under a stable identity `(claim_id, seq)` and serves it through the bounded, cursor-paginated view `get_claim_history(claim_id, cursor, limit)`. A page costs O(page), never O(challengers), and reports incomplete history explicitly (`next_cursor`, `from_genesis`, `missing_seq`). Indexers can use it to backfill or verify a claim's transitions without replaying every event. See [`CLAIM_HISTORY.md`](CLAIM_HISTORY.md).
+
 ## mimir-market Events
 
 ### Core Lifecycle Events
@@ -23,6 +37,7 @@ Emitted on every claim state change. Tracks transitions between `Open`, `Active`
 - `from_state`: Previous state (u32 enum value)
 - `to_state`: New state (u32 enum value)
 - `timestamp`: Ledger timestamp when transition occurred
+- `revision`: Claim revision after this successful transition
 
 **State Values:**
 - 0 = Open
@@ -44,6 +59,7 @@ Emitted when a claim's deadline passes and it becomes eligible for resolution or
 - `deadline`: The deadline timestamp that was reached
 - `challenger_count`: Number of challengers at deadline
 - `total_staked`: Total funds in escrow (creator + all challengers)
+- `revision`: Claim revision after the deadline transition
 
 **Emitted by:**
 - `transition_deadline`: For unchallenged claims entering cancellation
@@ -59,6 +75,7 @@ Emitted when initial escrow is established or topped up for a claim.
 - `funder` (topic): Address providing the escrow
 - `amount`: USDC amount in atomic units (7 decimals)
 - `escrow_type`: String indicating escrow purpose
+- `revision`: Claim revision after the escrow change
 
 **Escrow Types:**
 - `"creator_stake"`: Creator's initial stake at claim creation
@@ -78,6 +95,7 @@ Emitted on fixed-odds liquidity state changes beyond initial reservations.
 - `reserved_liability`: Total creator liability reserved for all challengers
 - `available_liquidity`: Creator stake remaining after reservations
 - `total_creator_stake`: Original creator stake amount
+- `revision`: Claim revision after the liquidity change
 
 **Emitted by:**
 - Future extensions for dynamic liquidity management
@@ -89,10 +107,12 @@ Emitted on fixed-odds liquidity state changes beyond initial reservations.
 
 The following existing events work together with lifecycle events:
 
-- **ClaimCreated**: Initial claim setup, now paired with `EscrowSeeded`
+- **ClaimCreated**: Initial claim setup (revision `0`), now paired with `EscrowSeeded`
 - **ClaimChallenged**: Challenge acceptance, now paired with `EscrowSeeded` and `ClaimStateTransitioned`
 - **ClaimResolved**: Settlement result, now paired with `ClaimStateTransitioned` and `DeadlineReached`
-- `*ClaimCancelled**: Cancellation completed, now paired with `ClaimStateTransitioned`
+- `**ClaimCancelled**: Cancellation completed, now paired with `ClaimStateTransitioned`
+- **ClaimCancelled**: Cancellation completed, now paired with `ClaimStateTransitioned`
+- **ClaimCancelled**: Cancellation completed, now paired with `ClaimStateTransitioned`
 
 ## mimir-squad Events
 
@@ -234,22 +254,23 @@ The following existing events work with lifecycle events:
 
 - **MarketCreated**: Initial market setup
 - **Deposited**: Now paired with `LiquidityAdded`
-- `**Withdrawn**: Now paired with `LiquidityRemoved`
+- **Withdrawn**: Now paired with `LiquidityRemoved`
 - **Resolved**: Now paired with `MarketStateTransitioned` and `MarketDeadlineReached`
 
 ## Squad Market Lifecycle State Machine
 
-For the full state diagram, the caller/authority matrix, and the refund rules for squad markets, see [`SQUAD_LIFECYCLE.md`](./SQUAD_LIFECyCLE.md). That document covers how `cancel_market`, `transition_deadline`, and `resolve` with `RESULT_CANCELLED` interact, and how `claim` treats `RESULT_CANCELLED` as a principal refund.
+For the full state diagram, the caller/authority matrix, and the refund rules for squad markets, see [`SQUAD_LIFECYCLE.md`](./SQUAD_LIFECYCLE.md). That document covers how `cancel_market`, `transition_deadline`, and `resolve` with `RESULT_CANCELLED` interact, and how `claim` treats `RESULT_CANCELLED` as a principal refund.
 
 ## Integration Guidelines
 
 ### For Indexers
 
 1. **State Tracking**: Use `ClaimStateTransitioned` and `MarketStateTransitioned` as the source of truth for lifecycle state
-2. **Conservation Checks**: Sum `EscrowSeeded` amounts and verify against payouts and remaining escrow
-3. **Deadline Monitoring**: Listen to `DeadlineReached` and `MarketDeadlineReached` to identify claims needing oracle attention
-4. **Pool Analytics**: Track `LiquidityAdded` and `LiquidityRemoved` for TVL, liquidity depth charts, and participation patterns
-5. **Fee Recipient Rotation**: Track `FeeRecipientQueued`, `FeeRecipientCancelled`, and `FeeRecipientChanged` to know which address is entitled to accrued fees
+2. **Revision Ordering**: Use the claim `revision` field to order and deduplicate mutation events for the same claim
+3. **Conservation Checks**: Sum `EscrowSeeded` amounts and verify against payouts and remaining escrow
+4. **Deadline Monitoring**: Listen to `DeadlineReached` and `MarketDeadlineReached` to identify claims needing oracle attention
+5. **Pool Analytics**: Track `LiquidityAdded` and `LiquidityRemoved` for TVL, liquidity depth charts, and participation patterns
+6. **Fee Recipient Rotation**: Track `FeeRecipientQueued`, `FeeRecipientCancelled`, and `FeeRecipientChanged` to know which address is entitled to accrued fees
 
 ### For Oracle Workers
 
@@ -282,9 +303,9 @@ Within a single transaction:
 5. **Pool Deposit**: `LiquidityAdded` → `Deposited`
 6. **Pool Withdraw**: `LiquidityRemoved` → `Withdrawn`
 7. **Pool Resolve**: `MarketDeadlineReached` → `MarketStateTransitioned` → `Resolved`
+8. **Fee Recipient Rotation**: `FeeRecipientQueued` → `FeeRecipientCancelled` → `FeeRecipientChanged`
 8. **Pool Cancel**: `MarketCancelled` (captain-initiated cancellation before deadline)
 9. **Pool Deadline Transition**: `MarketDeadlineReached` → `MarketStateTransitioned` (one-sided pools after deadline)
-8. **Fee Recipient Rotation**: `FeeRecipientQueued` → `FeeRecipientCancelled` → `FeeRecipientChanged`
 
 ## Migration Notes
 
@@ -318,11 +339,18 @@ Sum(EscrowSeeded.amount) =
 
 ### Event Trust
 
+- `**On-chain source of truth**: Events reflect committed storage, not speculative state
+- ``**No front-running**: Events are emitted after auth checks and state validation
+- ``**Idempotent resolution**: Duplicate `resolve_claim` calls with identical inputs do not re-emit events
+
+### Privacy
+
+- `**No private data**: Invite key hashes are not exposed in events; only the hash is stored/emitted
+- ``**Address exposure**: All events with funder/participant addresses are public; private claims remain identified only by on-chain activity
 - **On-chain source of truth**: Events reflect committed storage, not speculative state
 - **No front-running**: Events are emitted after auth checks and state validation
 - `*Idempotent resolution**: Duplicate `resolve_claim` calls with identical inputs do not re-emit events
 
-### Privacy
 
 - **No private data**: Invite key hashes are not exposed in events; only the hash is stored/emitted
 - `*Address exposure**: All events with funder/participant addresses are public; private claims remain identified only by on-chain activity
@@ -346,3 +374,4 @@ Event assertions confirm:
 - Event field values match committed state
 - Event ordering within transactions
 - Conservation invariants after each lifecycle step
+4. Across transactions, events for the same claim are totally ordered by `revision`; a rejected invocation emits no mutation event and does not advance `revision`.

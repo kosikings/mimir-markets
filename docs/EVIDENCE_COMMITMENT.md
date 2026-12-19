@@ -94,6 +94,24 @@ oracle does not settle them and `gatherCouncilVerdict` returns `null` first.
 bytes alone, for readers who only want to check the public body before rebuilding
 the full framed commitment.
 
+## Redacted research incident bundle
+
+A research incident bundle is a redacted, deterministic summary of a research gateway run that operators can share when investigating a failure. It is built from the gateway's request policy, source digests and bounded failure categories.
+
+Included:
+
+- request policy (per-agent budgets and allowed fetch routes),
+- source digests (SHA-256 of the captured snapshot bodies, never the bodies themselves),
+- bounded failure categories (a fixed enum, not raw error messages).
+
+Excluded by construction:
+
+- purchased private content (paid or gated source bodies),
+- provider credentials and API keys,
+- prompts, raw model reasoning, wallet and payout addresses.
+
+The bundle is exported as canonical JSON with fixed key order so two exports of the same run produce identical bytes. Coverage asserts the redaction boundary, including the failure case where a credential appears inside a source URL.
+
 ## Read-index storage
 
 `lib/ops/projection.ts` stores `evidenceHash` from `ClaimResolved` events into the
@@ -129,3 +147,13 @@ comparison is correct regardless of which encoding path produced each value.
 - Rollback is a code revert, not an env toggle: there is deliberately no switch to
   restore the ambiguous concatenation. The settled-on-chain digest is the record,
   and it is not rewritten by a redeploy.
+
+## Research citation provenance view
+
+[`ResearchSourceCitations.tsx`](../components/research/ResearchSourceCitations.tsx) exposes an expandable, bounded (`max-h-60 overflow-y-auto`) detail card via [`CitationProvenanceView.tsx`](../components/research/CitationProvenanceView.tsx) backed by [`lib/research/citations.ts`](../lib/research/citations.ts):
+
+- `ResearchCitationView` carries `capturedAt`, `capturedAtIso` (ISO 8601), `digestStatus` (`"verified" | "malformed" | "missing"`), and `sourceAvailability` (`"available" | "stale" | "unavailable" | "unverified"`), alongside `contentHash` (`64`-char SHA-256 hex digest with clipboard copy state) and `status` (`CitationRowStatus`).
+- **Source availability is strictly decoupled from claim truth value**: `"available"` and `"verified"` only indicate that a snapshot was fetched and its cryptographic digest is well-formed, never asserting that a market claim is true or how it resolves on-chain.
+- Both rendered rows and callers (`citationsFromContextPack`, `citationsFromResolutionSource`) retain backward-compatible fields (`capturedAt` remains optional on resolution cards).
+- **Results are bound to the market they were fetched for.** `BuildResearchCitationsOptions` (and so `ResearchSourceCitations`) accepts optional `currentScope` and `resultScope` (`CitationScope`: `{ marketId, revision? }`). When a result's scope differs from the selected market or source revision, the view is `cancelled` with no rows, so one market's evidence never renders under another market's header. Callers that pass neither keep the previous behavior. Fetching views use `createCitationFetchGuard()` from [`lib/research/citation-fetch-guard.ts`](../lib/research/citation-fetch-guard.ts): each `begin(scope)` aborts the previous request, and a superseded ticket's `isCurrent()` is false, so late responses are dropped. [`ReasoningFeed.tsx`](../components/vs/ReasoningFeed.tsx) uses both and hides the previous market's feed as soon as the selected market changes.
+- **Ordering is canonical, not arrival order** (#936): rows sort by trust tier, then most recent `capturedAt` first (undated rows last), then `citationSourceIdentity` — the content digest when present, otherwise the normalized URL. Equal capture times therefore never fall back to the position a source happened to occupy when the asynchronous response resolved, and the duplicate collapse uses the same comparator. `compareCitations` and `citationSourceIdentity` are exported so callers can reproduce the order without re-implementing it.

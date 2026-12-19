@@ -1,18 +1,19 @@
 //! Market lifecycle: create, deposit, withdraw, resolve, claim.
 
+use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{Address, Env, String};
 
 use crate::escrow;
 use crate::events;
 use crate::storage;
 use crate::types::{
-    ClaimResult, Error, Market, PendingOracle, BPS_DIVISOR, MAX_DURATION, MAX_FEE_BPS,
+    CancelPreview, ClaimResult, EntitlementPage, Error, Market, MigrationCompatibilityReport,
+    ParticipantEntitlement, PoolMigrationState, MIGRATION_REPORT_VERSION,
+    PendingFeeRecipient, PendingOracle, SettlementReadiness, BPS_DIVISOR,
+    FEE_RECIPIENT_TIMELOCK_SECONDS, MAX_DURATION, MAX_ENTITLEMENT_PAGE, MAX_FEE_BPS,
     MAX_PARTICIPANTS_PER_SIDE, MAX_QUESTION_BYTES, MAX_SQUAD_MEMBERS, MIN_DURATION,
-    ORACLE_TIMELOCK_SECONDS, RESULT_CANCELLED, SIDE_A, SIDE_B,
+    ORACLE_TIMELOCK_SECONDS, RESULT_CANCELLED, SETTLEMENT_MANIFEST_VERSION, SIDE_A, SIDE_B,
 };
-
-#[cfg(test)]
-mod payout_fixtures;
 
 /// The fee on one winning claim: `floor(profit * fee_bps / BPS_DIVISOR)`.
 ///
@@ -98,6 +99,44 @@ fn winner_gross(market: &Market, principal: i128) -> Result<i128, Error> {
         .checked_mul(principal)
         .map(|p| p / winner_pool)
         .ok_or(Error::Overflow)
+}
+
+/// Versioned digest binding the winning side, fee policy and pool totals of a
+/// resolved market. The digest is a SHA-256 over a fixed-layout preimage so the
+/// settlement manifest can be verified off-chain against the on-chain state.
+///
+/// Preimage layout (all integers big-endian):
+///   version (u32) || market_id (u64) || result (u32) || fee_bps (u32) ||
+///   pool_a (i128) || pool_b (i128) || remaining_escrow (i128)
+pub(crate) fn settlement_manifest_digest(
+    env: &Env,
+    market_id: u64,
+    market: &Market,
+) -> soroban_sdk::BytesN<32> {
+    let mut preimage = soroban_sdk::Bytes::new(env);
+    preimage.extend_from_array(&SETTLEMENT_MANIFEST_VERSION.to_be_bytes());
+    preimage.extend_from_array(&market_id.to_be_bytes());
+    preimage.extend_from_array(&market.result.to_be_bytes());
+    preimage.extend_from_array(&market.fee_bps.to_be_bytes());
+    preimage.extend_from_array(&market.pool_a.to_be_bytes());
+    preimage.extend_from_array(&market.pool_b.to_be_bytes());
+    preimage.extend_from_array(&market.remaining_escrow.to_be_bytes());
+    env.crypto().sha256(&preimage).into()
+}
+
+/// Exact liability totals for a resolved market: the remaining escrow that is
+/// still owed to winners, which must equal the sum of all unclaimed gross
+/// payouts. Any residual that is not exactly accounted for is a conservation
+/// violation.
+pub(crate) fn settlement_liability(market: &Market) -> Result<i128, Error> {
+    if !market.resolved {
+        return Err(Error::NotClaimable);
+    }
+    let total = market.pool_a.checked_add(market.pool_b).ok_or(Error::Overflow)?;
+    if market.remaining_escrow < 0 || market.remaining_escrow > total {
+        return Err(Error::ConservationViolation);
+    }
+    Ok(market.remaining_escrow)
 }
 
 pub fn initialize(
@@ -224,6 +263,12 @@ pub fn deposit(
     escrow::pull(env, &usdc, &participant, amount)?;
 
     storage::set_deposit(env, market_id, side, &participant, previous + amount);
+    if previous == 0 {
+        // The deposit is now committed, so the roster gains the position. A
+        // rejected transfer above leaves both the deposit and the roster
+        // untouched.
+        storage::push_participant(env, market_id, side, &participant);
+    }
     if side == SIDE_A {
         market.pool_a += amount;
     } else {
@@ -296,6 +341,9 @@ pub fn withdraw_before_deadline(
 
     let next = balance - amount;
     storage::set_deposit(env, market_id, side, &participant, next);
+    if next == 0 {
+        storage::remove_participant(env, market_id, side, &participant);
+    }
     if side == SIDE_A {
         market.pool_a -= amount;
         if next == 0 {
@@ -487,6 +535,31 @@ pub fn cancel_market(env: &Env, market_id: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Describe the refundable liabilities a cancellation of `market_id` would
+/// create, without performing it.
+///
+/// Read-only: no state is written, no tokens move, and no authority changes.
+/// The returned [`CancelPreview`] reports the refund owed to each side as its
+/// full pool total, matching what `cancel_market` followed by `claim` would
+/// pay. Returns [`Error::AlreadyResolved`] if the
+/// market is settled and [`Error::MarketClosed`] once the deadline has passed,
+/// mirroring `cancel_market`'s own gating.
+pub fn preview_cancel_market(env: &Env, market_id: u64) -> Result<CancelPreview, Error> {
+    let market = storage::get_market(env, market_id)?;
+
+    if market.resolved {
+        return Err(Error::AlreadyResolved);
+    }
+    if env.ledger().timestamp() >= market.deadline {
+        return Err(Error::MarketClosed);
+    }
+
+    Ok(CancelPreview {
+        refund_a: market.pool_a,
+        refund_b: market.pool_b,
+    })
+}
+
 pub fn claim(
     env: &Env,
     participant: Address,
@@ -654,6 +727,7 @@ pub fn preview_claim(
             net: 0,
         });
     }
+
     if market.result != RESULT_CANCELLED && side != market.result {
         return Ok(ClaimResult {
             gross: 0,
@@ -685,6 +759,263 @@ pub fn preview_claim(
         gross,
         fee,
         net: gross - fee,
+    })
+}
+
+/// Explicit claim state for a wallet on one side, so callers never have to
+/// infer meaning from a zero amount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimState {
+    /// Market not yet resolved; nothing is claimable yet.
+    NotResolved,
+    /// Wallet has no position on this side (read-only path, no error).
+    NoPosition,
+    /// Wallet lost (did not back the winning side).
+    Losing,
+    /// Wallet has a claimable amount, not yet pulled.
+    Claimable,
+    /// Wallet already pulled its payout.
+    AlreadyClaimed,
+}
+
+/// Distinguishes claimable from already-claimed without overloading zero.
+/// Read-only: never mutates state and never errors for a wallet with no position.
+pub fn preview_claim_state(
+    env: &Env,
+    market_id: u64,
+    side: u32,
+    participant: &Address,
+) -> Result<ClaimState, Error> {
+    let market = storage::get_market(env, market_id)?;
+    if !market.resolved {
+        return Ok(ClaimState::NotResolved);
+    }
+    let principal = storage::deposit_of(env, market_id, side, participant);
+    if principal <= 0 {
+        return Ok(ClaimState::NoPosition);
+    }
+    if market.result != RESULT_CANCELLED && side != market.result {
+        return Ok(ClaimState::Losing);
+    }
+    if storage::has_claimed(env, market_id, side, participant) {
+        return Ok(ClaimState::AlreadyClaimed);
+    }
+    Ok(ClaimState::Claimable)
+}
+
+/// Append a new depositor to the side's participant roster. The roster is what
+/// `get_entitlements_page` walks; it mirrors the deposit entries exactly.
+pub fn entitlements_page(
+    env: &Env,
+    market_id: u64,
+    offset: u32,
+    limit: u32,
+) -> Result<EntitlementPage, Error> {
+    // An unknown market is an explicit error, matching `get_market`, rather
+    // than an empty page that a caller could mistake for "no participants".
+    storage::get_market(env, market_id)?;
+    if limit > MAX_ENTITLEMENT_PAGE {
+        return Err(Error::PageTooLarge);
+    }
+
+    let side_a = storage::participants(env, market_id, SIDE_A);
+    let side_b = storage::participants(env, market_id, SIDE_B);
+    let total = side_a
+        .len()
+        .checked_add(side_b.len())
+        .ok_or(Error::Overflow)?;
+
+    let start = offset.min(total);
+    let remaining = total - start;
+    let take = if limit == 0 {
+        remaining
+    } else {
+        limit.min(remaining)
+    };
+
+    let mut items: soroban_sdk::Vec<ParticipantEntitlement> = soroban_sdk::Vec::new(env);
+    let mut cursor = start;
+    while cursor < start + take {
+        // Roster order is SIDE_A, then SIDE_B, each in deposit order. The same
+        // `offset` over unchanged state always restarts at the same record.
+        let (side, index) = if cursor < side_a.len() {
+            (SIDE_A, cursor)
+        } else {
+            (SIDE_B, cursor - side_a.len())
+        };
+        let participant = if side == SIDE_A {
+            side_a.get(index)
+        } else {
+            side_b.get(index)
+        }
+        .ok_or(Error::Overflow)?;
+        items.push_back(entitlement(env, market_id, side, &participant)?);
+        cursor += 1;
+    }
+
+    Ok(EntitlementPage {
+        items,
+        offset: start,
+        total,
+    })
+}
+
+/// One participant's entitlement, read without performing any payment.
+///
+/// The amounts come from [`preview_claim`], so a record and the payout it
+/// previews cannot diverge. A settled position reports zeros with
+/// `claimed = true`; an unresolved market, a losing side or a missing position
+/// reports zeros with `claimed = false`.
+fn entitlement(
+    env: &Env,
+    market_id: u64,
+    side: u32,
+    participant: &Address,
+) -> Result<ParticipantEntitlement, Error> {
+    let principal = storage::deposit_of(env, market_id, side, participant);
+    let claimed = storage::has_claimed(env, market_id, side, participant);
+    let preview = preview_claim(env, market_id, side, participant)?;
+    Ok(ParticipantEntitlement {
+        participant: participant.clone(),
+        side,
+        principal,
+        gross: preview.gross,
+        fee: preview.fee,
+        net: preview.net,
+        claimed,
+    })
+}
+
+/// Versioned settlement manifest for a resolved market: the version tag plus
+/// the digest binding its winning side, fee policy and pool totals. Read-only.
+pub fn settlement_manifest(
+    env: &Env,
+    market_id: u64,
+) -> Result<(u32, soroban_sdk::BytesN<32>), Error> {
+    let market = storage::get_market(env, market_id)?;
+    if !market.resolved {
+        return Err(Error::NotClaimable);
+    }
+    let digest = settlement_manifest_digest(env, market_id, &market);
+    Ok((SETTLEMENT_MANIFEST_VERSION, digest))
+}
+
+/// Read-only settlement readiness for `market_id`, reporting whether the
+/// oracle may resolve and whether pre-deadline withdrawals are still open.
+pub fn settlement_readiness(env: &Env, market_id: u64) -> Result<SettlementReadiness, Error> {
+    let market = storage::get_market(env, market_id)?;
+    let now = env.ledger().timestamp();
+    Ok(SettlementReadiness {
+        resolved: market.resolved,
+        oracle_ready: !market.resolved && now >= market.deadline,
+        withdrawal_open: !market.resolved && now < market.deadline,
+        remaining_escrow: market.remaining_escrow,
+    })
+}
+
+/// Queue a fee-recipient rotation. The current fee recipient must authorize and
+/// the change is timelocked, so accruals cannot be redirected instantly.
+pub fn queue_fee_recipient(env: &Env, new_recipient: Address) -> Result<(), Error> {
+    storage::fee_recipient(env)?.require_auth();
+    let executable_at = env
+        .ledger()
+        .timestamp()
+        .checked_add(FEE_RECIPIENT_TIMELOCK_SECONDS)
+        .ok_or(Error::Overflow)?;
+
+    storage::set_pending_fee_recipient(
+        env,
+        &PendingFeeRecipient {
+            next: new_recipient.clone(),
+            executable_at,
+        },
+    );
+    events::FeeRecipientQueued {
+        next: new_recipient,
+        executable_at,
+    }
+    .publish(env);
+    Ok(())
+}
+
+pub fn cancel_fee_recipient(env: &Env) -> Result<(), Error> {
+    storage::fee_recipient(env)?.require_auth();
+    if storage::pending_fee_recipient(env).is_none() {
+        return Err(Error::NoFeeRecipientQueued);
+    }
+    storage::clear_pending_fee_recipient(env);
+    events::FeeRecipientCancelled { cancelled: true }.publish(env);
+    Ok(())
+}
+
+/// Permissionless once the timelock has elapsed.
+pub fn execute_fee_recipient(env: &Env) -> Result<(), Error> {
+    let queued = storage::pending_fee_recipient(env).ok_or(Error::NoFeeRecipientQueued)?;
+    if env.ledger().timestamp() < queued.executable_at {
+        return Err(Error::Timelocked);
+    }
+    let previous = storage::fee_recipient(env)?;
+    storage::set_fee_recipient(env, &queued.next);
+    storage::clear_pending_fee_recipient(env);
+    events::FeeRecipientChanged {
+        next: queued.next,
+        previous,
+    }
+    .publish(env);
+    Ok(())
+}
+
+/// Read-only migration compatibility report for one live squad pool.
+///
+/// Classifies the pool and reports the liabilities an upgrade must preserve,
+/// without moving funds or writing storage. Resolution does not change a
+/// pool's liabilities: the same `remaining_escrow` (or, before resolution, the
+/// pool totals) backs every outstanding claim afterwards.
+pub fn migration_compatibility_report(
+    env: &Env,
+    market_id: u64,
+) -> Result<MigrationCompatibilityReport, Error> {
+    let market = storage::get_market(env, market_id)?;
+    let total = market
+        .pool_a
+        .checked_add(market.pool_b)
+        .ok_or(Error::Overflow)?;
+
+    let state = if !market.resolved {
+        PoolMigrationState::Unresolved
+    } else if market.remaining_escrow == 0 {
+        PoolMigrationState::Settled
+    } else if market.result == RESULT_CANCELLED {
+        PoolMigrationState::Cancelled
+    } else {
+        PoolMigrationState::PartiallyClaimed
+    };
+
+    // Before resolution every deposit is still owned by a user (and remains
+    // withdrawable until the deadline); after resolution only the remaining
+    // escrow is owed.
+    let outstanding_user_liability = if market.resolved {
+        market.remaining_escrow
+    } else {
+        total
+    };
+
+    let compatible = assert_market_conservation(&market).is_ok()
+        && outstanding_user_liability >= 0
+        && outstanding_user_liability <= total;
+
+    Ok(MigrationCompatibilityReport {
+        version: MIGRATION_REPORT_VERSION,
+        market_id,
+        state,
+        resolved: market.resolved,
+        result: market.result,
+        pool_a: market.pool_a,
+        pool_b: market.pool_b,
+        remaining_escrow: market.remaining_escrow,
+        outstanding_user_liability,
+        winner_claims: market.winner_claims,
+        compatible,
     })
 }
 

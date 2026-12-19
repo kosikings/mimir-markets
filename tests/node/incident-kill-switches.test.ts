@@ -138,7 +138,7 @@ function copySignal(): CopySignal {
 function copyContext(overrides: Partial<CopyExecutionContext> = {}): CopyExecutionContext {
   return {
     now: NOW, globalPaused: false,
-    usage: { usedTodayUsdc: 0, usedThisWeekUsdc: 0, openExposureUsdc: 0, realizedLossAtomic: "0" },
+    usage: { usedTodayUsdc: 0, usedThisWeekUsdc: 0, openExposureUsdc: 0, realizedLossAtomic: "0", principalAtRiskAtomic: "0" },
     existingClaimIds: new Set(), ancestryAgentIds: ["agent-a"], configuredUsdc: USDC,
     configuredSpender: MIMIR, onchainAllowanceAtomic: 10n * UNIT,
     simulation: { ok: true, blockNumber: 100n }, ...overrides,
@@ -164,7 +164,7 @@ async function contractWrite(write: () => Promise<unknown>): Promise<Outcome> {
   return "passed";
 }
 
-async function workerCycle(worker: "market_creator" | "council", pause: Pausable): Promise<Outcome> {
+async function workerCycle(worker: "market_creator" | "council" | "traders", pause: Pausable): Promise<Outcome> {
   let cycles = 0;
   await reportingPoll(worker, `test-${worker}`, 60, async () => { cycles += 1; }, { pause });
   return cycles === 0 ? "refused" : "passed";
@@ -218,6 +218,7 @@ const PROBES: Record<Pausable, Probe> = {
 
   market_creator_worker: () => workerCycle("market_creator", "market_creator_worker"),
   council_worker: () => workerCycle("council", "council_worker"),
+  trader_worker: () => workerCycle("traders", "trader_worker"),
 
   research: async () => {
     let fetches = 0;

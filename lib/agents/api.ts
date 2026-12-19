@@ -36,7 +36,7 @@ export const AGENT_REGISTRY_FEATURE = "byoa_registry" as const;
  * them locally so the failure is clear and never reaches the wire.
  */
 export const AGENT_OWNER_SIGNED_ACTIONS: readonly AgentApiAction[] = [
-  "issueKey", "revokeKey", "rotateKey", "grantSpend",
+  "register", "revoke", "issueKey", "revokeKey", "rotateKey", "grantSpend", "revokeSpend",
 ];
 
 /** True when an action must be owner-signed. */
@@ -44,7 +44,7 @@ export function isOwnerSignedAction(action: AgentApiAction): boolean {
   return (AGENT_OWNER_SIGNED_ACTIONS as readonly string[]).includes(action);
 }
 
-export interface SignedAgentRequesT<T = unknown> {
+export interface SignedAgentRequest<T = unknown> {
   version: typeof AGENT_API_VERSION;
   agentId: string;
   action: AgentApiAction;
@@ -72,7 +72,7 @@ export const AGENT_ACTION_PAUSE: Partial<Record<AgentApiAction, Pausable>> = {
 export function agentActionPauseGate(
   action: AgentApiAction,
   env: Record<string, string | undefined> = process.env,
-): WriteGAteResult {
+): WriteGateResult {
   const capability = AGENT_ACTION_PAUSE[action];
   return capability ? checkWriteAllowed({ capability }, env) : { allowed: true };
 }
@@ -119,7 +119,7 @@ export function agentRequestMessage(request: Omit<SignedAgentRequest, "signature
  * `register` needs two proofs: the owner grants the record, and the operator
  * proves it controls the hot key it is about to be handed. They are separate
  * messages because they are separate claims — one signature must never satisfy
- * both — and the leading `Mimir …' line is the domain separation that keeps a
+ * both — and the leading `Mimir …` line is the domain separation that keeps a
  * proof harvested from another surface from verifying here.
  *
  * Exported so the published wire contract carries the exact bytes an operator has
@@ -128,7 +128,7 @@ export function agentRequestMessage(request: Omit<SignedAgentRequest, "signature
 export const AGENT_OPERATOR_PROOF_DOMAIN = "Mimir agent operator proof";
 
 export function operatorProofMessage(agentId: string, operatorWallet: string): string {
-  // NOT lowercased. A strdk is case-sensitive base32; folding the case names a
+  // NOT lowercased. A strkey is case-sensitive base32; folding the case names a
   // wallet that does not exist.
   return `${AGENT_OPERATOR_PROOF_DOMAIN}\nagent: ${agentId}\noperator: ${operatorWallet.trim()}`;
 }
@@ -154,7 +154,7 @@ export function validateAgentRequestEnvelope(
     if (!/^[a-z0-9][a-z0-9-]{2,63}$/.test(request.agentId)) errors.push("invalid agentId");
     if (request.idempotencyKey && request.idempotencyKey.length > 128) errors.push("invalid idempotencyKey");
     if (signedRequestPayloadBytes(request.body) > MAX_SIGNED_REQUEST_PAYLOAD_BYTES) {
-      errors.push(`payload exceeds ${MAX_SIGNAD_REQUEST_PAYLOAD_BYTES} bytes`);
+      errors.push(`payload exceeds ${MAX_SIGNED_REQUEST_PAYLOAD_BYTES} bytes`);
     }
     return errors;
   }
@@ -175,7 +175,7 @@ export function validateAgentRequestEnvelope(
   if (!/^[A-Za-z0-9+/]{16,86}={0,2}$/.test(request.signature)) {
     errors.push("invalid signature encoding");
   }
-  if (signedRequestPayloadBytes(request.body) > MAX_SIGNAD_REQUEST_PAYLOAD_BYTES) {
+  if (signedRequestPayloadBytes(request.body) > MAX_SIGNED_REQUEST_PAYLOAD_BYTES) {
     errors.push(`payload exceeds ${MAX_SIGNED_REQUEST_PAYLOAD_BYTES} bytes`);
   }
   return errors;

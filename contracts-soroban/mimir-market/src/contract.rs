@@ -4,14 +4,20 @@
 use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, String, Vec};
 
 use crate::admin;
+use crate::claim_history;
 use crate::claims;
 use crate::escrow;
+use crate::fees;
 use crate::resolve;
 use crate::storage;
 use crate::types::{
-    Challenger, ChallengerPage, Claim, ClaimFeeView, CreateParams, Error, FeePolicy,
-    MarketConfig, PayoutQuote, PendingFeePolicy, PendingOracle, PlatformStats, Verdict,
-    WinnerSide, MAX_BATCH_SIZE,
+    Challenger, ChallengerPage, Claim, ClaimFeeView, ClaimHistoryPage, ClaimStatement, CreateParams, Error, FeeClassLiability,
+    FeeLiabilitySummary, FeePolicy, FeeRecipientClass,
+    FeePolicyCompatibility, MarketConfig, PayoutPreview, PayoutQuote, PendingFeePolicy, PendingOracle, PlatformStats,
+    ResolutionExpirationPolicy, Verdict, VersionedPayoutQuote,
+    WinnerSide, ContractLimits, ClaimPreflight, FEE_TIMELOCK_SECONDS, LIMITS_VERSION_V1, MAX_BATCH_SIZE,
+    MAX_CHALLENGERS, MAX_CLAIM_METADATA_BYTES, MAX_INVITE_KEY_BYTES, MAX_METADATA_BYTES,
+    MAX_TOTAL_FEE_BPS, ORACLE_TIMELOCK_SECONDS,
 };
 
 #[contract]
@@ -159,13 +165,6 @@ impl MimirMarket {
 
     /// Solidity used `msg.sender`; Soroban has no equivalent for a top-level
     /// call, so the beneficiary is an explicit argument that must authorize.
-    ///
-    /// Withdrawals are intentionally NOT gated by the pause flag: pause
-    /// controls may halt new claims, challenges, and resolutions, but must
-    /// never block a funded user from pulling their own balance. This keeps
-    /// contract-first accounting intact — a paused market still owes its
-    /// users their escrowed funds, and the only safe way to honor that is to
-    /// let them withdraw.
     pub fn withdraw(env: Env, who: Address) -> Result<i128, Error> {
         resolve::withdraw(&env, who)
     }
@@ -176,20 +175,52 @@ impl MimirMarket {
 
     // ── Views ────────────────────────────────────────────────────────────────
 
+    /// Read-only preflight for a claim resolution (#779).
+    ///
+    /// Returns structural eligibility (lifecycle + constraints) separately
+    /// from the "a signed submission will still need the oracle's auth"
+    /// signal. **Never mutates state**: no `require_auth`, no storage write,
+    /// no TTL bump, no event. Callers that want to know whether a later
+    /// `resolve_claim` *will succeed* must still treat a successful
+    /// preflight as necessary, not sufficient — `preflight_claim` says
+    /// nothing about the verdict the oracle would submit.
+    pub fn preflight_claim(env: Env, claim_id: u64) -> Result<ClaimPreflight, Error> {
+        resolve::preflight_claim(&env, claim_id)
+    }
+
     pub fn get_claim(env: Env, claim_id: u64) -> Result<Claim, Error> {
         storage::get_claim(&env, claim_id)
+    }
+
+    /// Canonical statement for independent client verification.
+    ///
+    /// Returns the public question, the immutable `context_hash` as
+    /// `source_commitment`, the deadline, and a v1 SHA-256 digest over exactly
+    /// those inputs. See `util::claim_statement_digest` for the byte encoding.
+    /// The statement is stable for the life of the claim, including after
+    /// challenge, resolution, or cancellation. Unknown ids fail with
+    /// `Error::ClaimNotFound`.
+    pub fn get_claim_statement(env: Env, claim_id: u64) -> Result<ClaimStatement, Error> {
+        claims::get_claim_statement(&env, claim_id)
+    }
+
+    /// Alias of `get_claim_statement`, named for callers that export a
+    /// statement to an indexer or worker.
+    pub fn export_claim_statement(env: Env, claim_id: u64) -> Result<ClaimStatement, Error> {
+        claims::get_claim_statement(&env, claim_id)
+    }
+
+    /// Digest-only view for callers that need just the canonical v1 digest
+    /// without marshalling the full statement.
+    pub fn get_claim_statement_digest(env: Env, claim_id: u64) -> Result<BytesN<32>, Error> {
+        Ok(claims::get_claim_statement(&env, claim_id)?.digest)
     }
 
     /// Paginated list of claim ids created by `creator`, in creation order.
     ///
     /// Returns up to `limit` ids starting at `offset` (0-based) together with
-    /// the creator's total claim count, so callers can detect the last page
-    /// without an extra empty fetch. An `offset` beyond the end of the index
+    /// the creator's total claim count. An `offset` beyond the end of the index
     /// returns an empty `Vec` with `total` set correctly.
-    ///
-    /// The per-creator index is appended in `create_claim` and stored as
-    /// bounded pages of ids, so this read costs O(limit) rather than
-    /// O(total claims). TTL is extended on read like other persistent views.
     pub fn get_creator_claims(
         env: Env,
         creator: Address,
@@ -199,7 +230,94 @@ impl MimirMarket {
         if !storage::is_initialized(&env) {
             return Err(Error::NotInitialized);
         }
-        Ok(storage::creator_claims_page(&env, &creator, offset, limit))
+        let (ids, total) = storage::get_creator_claims(&env, &creator, offset, limit);
+        Ok((ids, u32::try_from(total).unwrap_or(u32::MAX)))
+    }
+
+    /// One bounded page of a claim's transition history (#781), oldest first.
+    ///
+    /// Each transition carries its stable identity `(claim_id, seq)`; `seq`
+    /// starts at 1 and is never reused, so a reference stays valid as new
+    /// transitions are appended. Returns transitions with `seq > cursor`
+    /// (`cursor = 0` for the first page; then the previous `next_cursor`).
+    ///
+    /// Bounded: at most `MAX_HISTORY_PAGE_SIZE` (50) entries per call;
+    /// `limit = 0` means that maximum and a larger `limit` is refused with
+    /// `Error::HistoryPageTooLarge` before any storage read. The read opens one
+    /// entry per returned transition plus the claim's history head and never
+    /// the challenger roster, so its cost is O(page), not O(challengers).
+    ///
+    /// Incomplete history is explicit: `next_cursor` is `Some` while later
+    /// transitions exist, `from_genesis == false` means transitions before
+    /// seq 1 were never recorded on chain (claim predates history tracking),
+    /// and `missing_seq` names an archived entry the page stopped at.
+    /// Unknown claim ids return `Error::ClaimNotFound`.
+    pub fn get_claim_history(
+        env: Env,
+        claim_id: u64,
+        cursor: u32,
+        limit: u32,
+    ) -> Result<ClaimHistoryPage, Error> {
+        claim_history::get_page(&env, claim_id, cursor, limit)
+    }
+
+    /// Preview payout aggregate and completeness for a creator's claim history.
+    ///
+    /// Reads up to `limit` claim ids starting at `offset` (0-based) from the
+    /// creator index, loading each claim and aggregating gross, fee, net and liability.
+    ///
+    /// # Invariants
+    ///
+    /// - **Explicit missing observations:** If the page is truncated (`limit < total`
+    ///   or `offset > 0`) or any claim cannot be loaded, `missing_observations`
+    ///   records the missing count explicitly and `is_complete` is `false`.
+    /// - **Never present incomplete aggregate as verified total liability:**
+    ///   `verified_total_liability` is `Some(amount)` ONLY when `is_complete` is `true`.
+    ///   When truncated or missing observations exist, `verified_total_liability` is `None`.
+    pub fn preview_creator_payouts(
+        env: Env,
+        creator: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Result<PayoutPreview, Error> {
+        if !storage::is_initialized(&env) {
+            return Err(Error::NotInitialized);
+        }
+        let total_count = storage::creator_claim_count(&env, &creator);
+        let (ids, _) = storage::get_creator_claims(&env, &creator, offset, limit);
+        let is_truncated = (offset as u64) > 0
+            || (limit > 0 && (offset as u64 + ids.len() as u64) < total_count);
+
+        let mut claims: Vec<Option<Claim>> = Vec::new(&env);
+        for id in ids.iter() {
+            claims.push_back(storage::get_claim_opt(&env, id));
+        }
+
+        fees::aggregate_payout_preview(&env, &claims, total_count as u32, is_truncated)
+    }
+
+    /// Preview payout aggregate and completeness for an explicit batch of claim ids.
+    ///
+    /// Guards against over-sized batches with `Error::BatchTooLarge`.
+    /// Missing claims are marked as missing observations, setting `is_complete = false`
+    /// and leaving `verified_total_liability = None`.
+    pub fn preview_claims_batch(
+        env: Env,
+        ids: Vec<u64>,
+    ) -> Result<PayoutPreview, Error> {
+        if ids.len() > MAX_BATCH_SIZE {
+            return Err(Error::BatchTooLarge);
+        }
+        if !storage::is_initialized(&env) {
+            return Err(Error::NotInitialized);
+        }
+
+        let mut claims: Vec<Option<Claim>> = Vec::new(&env);
+        for id in ids.iter() {
+            claims.push_back(storage::get_claim_opt(&env, id));
+        }
+
+        fees::aggregate_payout_preview(&env, &claims, ids.len(), false)
     }
 
     /// The claim's verdict with its explicit encoding version.
@@ -214,13 +332,6 @@ impl MimirMarket {
     /// Convenience view returning only the decoded verdict side.
     pub fn get_verdict_side(env: Env, claim_id: u64) -> Result<WinnerSide, Error> {
         resolve::get_verdict(&env, claim_id)?.decode()
-    }
-
-    /// Whether the contract is currently paused. Pause halts new claims,
-    /// challenges, and resolutions, but never blocks `withdraw` or
-    /// `claim_fees` — see those entry points for the invariant.
-    pub fn is_paused(env: Env) -> bool {
-        storage::is_paused(&env)
     }
 
     /// Batch-read up to [`MAX_BATCH_SIZE`] claims in one simulated call.
@@ -295,6 +406,28 @@ impl MimirMarket {
         Ok(results)
     }
 
+    /// Versioned snapshot of the contract's resource limits, so clients can size
+    /// batch and pagination requests without probing live failures.
+    ///
+    /// Response layout: `(version, max_batch_size)`. `version` is bumped whenever
+    /// the layout changes; existing fields keep their meaning across versions.
+    pub fn get_contract_limits(env: Env) -> Result<ContractLimits, Error> {
+        if !storage::is_initialized(&env) {
+            return Err(Error::NotInitialized);
+        }
+        Ok(ContractLimits {
+            version: LIMITS_VERSION_V1,
+            max_challengers: MAX_CHALLENGERS,
+            max_batch_size: MAX_BATCH_SIZE,
+            max_invite_key_bytes: MAX_INVITE_KEY_BYTES,
+            max_metadata_bytes: MAX_METADATA_BYTES,
+            max_claim_metadata_bytes: MAX_CLAIM_METADATA_BYTES,
+            max_total_fee_bps: MAX_TOTAL_FEE_BPS,
+            fee_timelock_seconds: FEE_TIMELOCK_SECONDS,
+            oracle_timelock_seconds: ORACLE_TIMELOCK_SECONDS,
+        })
+    }
+
     pub fn get_claim_market_config(env: Env, claim_id: u64) -> Result<MarketConfig, Error> {
         Ok(storage::get_claim(&env, claim_id)?.market)
     }
@@ -346,6 +479,39 @@ impl MimirMarket {
         resolve::quote_challenger_payout(&env, claim_id, &challenger)
     }
 
+    /// Read the current arithmetic policy without reading any claim or wallet.
+    pub fn rounding_policy_version(env: Env) -> u32 {
+        let _ = env;
+        fees::ROUNDING_POLICY_VERSION
+    }
+
+    /// Preview a payout only under the caller's explicitly required policy.
+    /// Unsupported versions are refused before reading the claim or roster.
+    pub fn quote_payout_versioned(
+        env: Env,
+        claim_id: u64,
+        challenger: Address,
+        required_version: u32,
+    ) -> Result<VersionedPayoutQuote, Error> {
+        fees::require_rounding_policy_version(required_version)?;
+        Ok(VersionedPayoutQuote {
+            rounding_policy_version: fees::ROUNDING_POLICY_VERSION,
+            quote: resolve::quote_challenger_payout(&env, claim_id, &challenger)?,
+        })
+    }
+
+    /// Pull once using the same policy as a versioned preview. This retains the
+    /// legacy payout's authorization, fee accrual, dust and frozen-token fallback.
+    pub fn claim_payout_versioned(
+        env: Env,
+        challenger: Address,
+        claim_id: u64,
+        required_version: u32,
+    ) -> Result<i128, Error> {
+        fees::require_rounding_policy_version(required_version)?;
+        resolve::claim_challenger_payout(&env, challenger, claim_id)
+    }
+
     pub fn get_platform_stats(env: Env) -> Result<PlatformStats, Error> {
         let usdc = storage::usdc(&env)?;
         Ok(PlatformStats {
@@ -359,6 +525,14 @@ impl MimirMarket {
 
     pub fn get_fee_policy(env: Env) -> Result<FeePolicy, Error> {
         storage::fee_policy(&env)
+    }
+
+    /// Bounded fee-policy compatibility query for generated clients.
+    ///
+    /// Pure read returning supported policy fields, hard caps, timelock,
+    /// USDC escrow scale, rounding semantics, and current/pending policy state.
+    pub fn get_fee_policy_compatibility(env: Env) -> Result<FeePolicyCompatibility, Error> {
+        fees::fee_policy_compatibility(&env)
     }
 
     pub fn get_pending_fee_policy(env: Env) -> Option<PendingFeePolicy> {
@@ -385,7 +559,66 @@ impl MimirMarket {
         storage::withdrawable(&env, &who)
     }
 
+    /// Batched withdrawable balances, position-stable with `addrs`.
+    ///
+    /// Refuses the whole call with `Error::BatchTooLarge` above
+    /// `MAX_BATCH_SIZE`; unknown addresses return `0` in their slot.
+    pub fn get_withdrawable_batch(
+        env: Env,
+        addrs: Vec<Address>,
+    ) -> Result<Vec<i128>, Error> {
+        storage::get_withdrawable_batch(&env, addrs)
+    }
+
+    #[cfg(test)]
+    pub fn add_withdrawable(env: Env, who: Address, amount: i128) {
+        storage::add_withdrawable(&env, &who, amount);
+    }
+
     pub fn get_accrued_fees(env: Env, who: Address) -> i128 {
         storage::accrued_fees(&env, &who)
+    }
+
+    /// Return accrued, unclaimed fees for an individual address filtered by recipient class.
+    pub fn get_accrued_class_fees(
+        env: Env,
+        who: Address,
+        recipient_class: FeeRecipientClass,
+    ) -> i128 {
+        storage::accrued_class_fees(&env, &who, recipient_class)
+    }
+
+    /// Return aggregate fee liabilities by known recipient class (Platform and AgentOwner)
+    /// alongside total collectible fees, user principal in custody, and total parked withdrawables.
+    /// Bounded O(1) query without iterating markets.
+    pub fn get_fee_liability_summary(env: Env) -> Result<FeeLiabilitySummary, Error> {
+        fees::fee_liability_summary(&env)
+    }
+
+    /// Alias for get_fee_liability_summary matching generic query naming.
+    pub fn get_fee_liabilities(env: Env) -> Result<FeeLiabilitySummary, Error> {
+        fees::fee_liability_summary(&env)
+    }
+
+    /// Return fee liability for a specific known recipient class (Platform or AgentOwner).
+    pub fn get_fee_liability_by_class(
+        env: Env,
+        recipient_class: FeeRecipientClass,
+    ) -> Result<FeeClassLiability, Error> {
+        fees::fee_liability_by_class(&env, recipient_class)
+    }
+
+    /// Current total uncollected withdrawable balances parked across all users.
+    pub fn get_total_withdrawable(env: Env) -> i128 {
+        storage::total_withdrawable(&env)
+    }
+
+    /// Read-only descriptor of the currently approved oracle resolution and
+    /// claim expiration policy enforced by `claims` and `resolve`.
+    ///
+    /// Pure read: requires no auth, touches no storage, moves no USDC, and
+    /// preserves oracle-only resolution and existing withdrawal rights.
+    pub fn get_resolution_expiration_policy(_env: Env) -> ResolutionExpirationPolicy {
+        resolve::resolution_expiration_policy()
     }
 }

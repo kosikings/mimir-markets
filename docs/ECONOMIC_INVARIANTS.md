@@ -46,9 +46,30 @@ Source: `contracts-soroban/mimir-market/src/fees.rs`, mirrored off-chain in
   for an unrelated address having nothing to claim.
 - Lifetime accrued and claimed totals (`get_platform_stats`) support reconciliation
   against the off-chain atomic ledger.
+- Aggregate fee liabilities are queryable in O(1) constant time via
+  `get_fee_liability_summary()` and `get_fee_liability_by_class(recipient_class)`
+  without iterating over individual claims.
+- Recipient classes are categorized into `FeeRecipientClass::Platform` (1) and
+  `FeeRecipientClass::AgentOwner` (2). Each class tracks `accrued`, `claimed`, and
+  outstanding `collectible` liabilities independently.
+- Collectible fees (`accrued - claimed`) are strictly segregated from user
+  principal held in custody:
+  `user_principal = total_escrow_balance.saturating_sub(total_collectible_fees)`.
+- Parked and unclaimed user funds are tracked via `get_total_withdrawable()`.
 - Exact-balance intake (`escrow::pull`) rejects fee-on-transfer and rebasing
   behaviour: the contract asserts escrow moved by exactly the requested amount and
   errors with `UnsupportedToken` otherwise.
+- Generated clients can inspect the bounded fee-policy compatibility descriptor via
+  `get_fee_policy_compatibility`, which returns `FeePolicyCompatibility` in O(1)
+  instance storage reads: `schema_version`, bounded `supported_fields`
+  (`platform_fee_bps`, `agent_owner_fee_bps`, `platform_recipient`,
+  `agent_owner_recipient`, `revision`), hard caps (`max_total_fee_bps`,
+  `bps_divisor`, `fee_timelock_seconds`, `usdc_decimals`, `min_stake`),
+  `rounding_mode` (`FeeRoundingMode::FloorPerLegParticipantRemainder`),
+  `profit_only`, `pull_based_payouts`, `exact_usdc_escrow`, and live
+  `current_revision`, `current_total_fee_bps`, and `has_pending_policy`. Uninitialized
+  contracts fail closed with `Error::NotInitialized`. Tests:
+  `src/test_fee_policy_compat.rs`.
 
 ### Principal-safe payout preview
 
@@ -79,6 +100,25 @@ established gross meaning for `total_return_multiple` and gains a `fee_adjusted`
 marker, so the fee-adjusted and fee-unknown cases stay distinguishable without
 renaming an event or an envelope field.
 
+### Payout preview completeness under truncated history
+
+When aggregating payout preview and liability across claim history (`preview_creator_payouts`
+and `preview_claims_batch` in `contracts-soroban/mimir-market/src/fees.rs` and `contract.rs`),
+the aggregate explicitly reports completeness:
+
+- **Explicit missing observations:** If claim history is truncated by pagination
+  (`limit < total_claims` or `offset > 0`) or if any claim in a requested batch cannot be
+  observed, `missing_observations` is marked explicitly and `is_complete` is `false`.
+- **Incomplete aggregates are never presented as verified total liability:**
+  `verified_total_liability` is `Option::Some(aggregate_liability)` ONLY when
+  `is_complete` is `true` (`missing_observations == 0` and `is_truncated == false`).
+  Whenever history is truncated or incomplete, `verified_total_liability` is `None`,
+  preventing any caller or keeper from presenting an incomplete aggregate as a verified
+  total liability.
+- Tests: `src/test_payout_preview_completeness.rs`. Covers complete history, limit-truncated
+  slices, offset-truncated slices, missing observations, boundary limits, and fixed-odds
+  reserved liability accounting.
+
 ### Settlement conservation
 
 `conservation_holds_across_every_verdict` asserts, for every `WinnerSide`, that
@@ -91,6 +131,37 @@ payouts + fees + dust equals escrow inflow. Alongside it:
 - `fixed_odds_with_several_challengers_conserves_exactly`
 - `draw_refunds_everyone_in_full_with_no_fee` and the `Unresolvable` equivalent
 - `a_quote_matches_what_the_pull_actually_pays`
+
+### Offline settlement conservation verifier
+
+`settlement_verifier::verify_manifest` (`src/settlement_verifier.rs`) re-checks a
+recorded settlement with no chain access: no `Env`, no RPC, no storage and no
+allocation, so it also builds for `wasm32v1-none`. It reads a canonical
+version-1 settlement manifest (plain text, atomic USDC integers, challengers in
+claim order) and re-derives every leg from the same integer rules the contract
+uses: fees on profit only with each leg floored and a leg without a recipient
+not charged, pool share or fixed-odds gross, principal back on a draw or an
+unresolvable verdict, and the last claimant taking the escrow that is left.
+
+It returns the first disagreement as a `Mismatch`:
+
+- `Leg { leg, field: Principal | Fee | Net, expected, found }` for a creator or
+  challenger leg whose gross, fee or net differs from the rule;
+- `Remainder { expected, found }` when the escrow left over is wrong, including
+  dust stranded after every challenger has claimed;
+- `Conservation { inflow, accounted }` when paid + fees + remaining is not the
+  inflow;
+- `Malformed { line }`, `UnsupportedVersion`, `Missing { record }` or `Overflow`
+  for a manifest that cannot be read safely. A repeated record, a signed or
+  decimal amount, and a claim listed after an unclaimed challenger are refused.
+
+The contract stays authoritative; the verifier is evidence, not a source of
+truth. The manifest format is documented at the top of the module, and the
+canonical synthetic fixtures live in
+`contracts-soroban/mimir-market/fixtures/settlement/` (pool with dust, fixed
+odds, creator win with a recipient-less fee leg, draw, partial claims). Tests:
+`src/test_settlement_verifier.rs`, which verifies each fixture and then moves
+one amount at a time to pin each mismatch.
 
 ### Settlement dust is deterministic and isolated
 
@@ -143,6 +214,21 @@ A payout the contract cannot deliver — a frozen or authorisation-revoked USDC
 trustline makes the Stellar Asset Contract transfer fail — is parked as a
 withdrawable balance rather than failing the whole settlement
 (`escrow::push_or_park`, tested by `a_blocked_challenger_has_their_payout_parked`).
+
+### Partial settlements, refunds, fees and incomplete history
+
+The off-chain portfolio statement is derived from indexed events and is checked
+against totals computed independently of the production reducer. Fixtures in
+`tests/node/portfolio-statement-comparison.fixtures.ts` are synthetic and
+deterministic: they cover partial settlements (a claim settled in several pulls
+with a remainder), refunds (cancelled claims and parked refunds), fees (profit-only
+fee snapshots with and without a recipient), and incomplete history (events that
+are missing or arrive out of order, which must be reported rather than silently
+totalled). The expected totals are summed directly from the fixture events with
+integer atomic-USDC arithmetic and compared against the reducer output in
+`lib/portfolio-performance.ts`. A boundary case with a missing settlement event
+asserts the statement is flagged incomplete instead of reporting a partial total
+as final.
 
 ### Cancellation is guarded against active claims
 
@@ -202,13 +288,17 @@ Source: `contracts-soroban/mimir-squad/src/pool.rs`. Tests: `src/test_lifecycle.
 
 ## Virtual baskets
 
-Source: `lib/baskets.ts`. Tests: `tests/node/baskets.test.ts`,
-`tests/node/basket-returns.test.ts`.
+Source: `lib/baskets.ts`, `lib/mirror-queue.ts`, `lib/server/mirror-queue.ts`. Tests: `tests/node/baskets.test.ts`,
+`tests/node/basket-returns.test.ts`, `tests/node/basket-rebalance-mirror-race.test.ts`.
 
 - Weights equal exactly 10,000 bps and single-agent/category caps are enforced.
 - Paused/stale/failed-copy allocation remains idle USDC and cannot fabricate NAV.
 - Share/deposit/redemption and high-water-mark calculations use integer rounding
   with explicit dust ownership.
+- Mirror-queue suggestions are user-signed intents, never custodial stakes:
+  repeated subscriptions and overlapping baskets are deduplicated by `claimId`,
+  basket rebalances update only unmirrored open claims, and late position
+  observations exclude claims already staked by the subscriber.
 - Funded deposits remain off until the external audit and legal/eligibility gates in
   `LAUNCH_GATE_STATUS.md` are complete.
 
@@ -219,3 +309,30 @@ Soroban host rejects a call that re-enters a contract already on the call stack,
 the EVM `nonReentrant` modifier has no counterpart to port. The ordering discipline it protected
 (state written before an external transfer) is kept anyway, because it is also what
 makes the pull paths correct.
+  claim order, an exactly dividing pool leaves none
+
+## Cross-version claim migration
+
+Soroban contract state is authoritative across an upgrade: the contract id and
+its persistent `Claim`, `Challengers`, `Verdict` and `Withdrawable` entries
+survive, so settlement after the upgrade must preserve the escrow liability,
+the verdict meaning and the pull eligibility a claim had before it.
+
+The replay fixtures under
+`contracts-soroban/tests/fixtures/claim-migrations/` describe synthetic funded
+states (active, resolved without a versioned verdict, partially paid and a
+dust boundary). `contracts-soroban/mimir-market/src/test_migration_fixtures.rs`
+builds each state, snapshots the pre-upgrade liability, and replays the pull
+endpoints after the upgrade:
+
+- **Liability:** a resolved claim keeps exactly its `remaining_escrow`; an
+  active claim resolves to `creator_stake + total_challenger_stake`. Every
+  gross pull draws down that figure, and the final puller absorbs the
+  truncation dust, so the escrow empties to zero (fees excepted).
+- **Verdict meaning:** a claim resolved by a pre-versioning build has no
+  `Verdict` record. `get_verdict` falls back to `Claim.winner_side` and reports
+  it as `VERDICT_VERSION_V1`; a challenger-win stays payable and a creator-win
+  keeps challenger pulls ineligible (`ChallengersDidNotWin`).
+- **Pull eligibility:** an unresolved claim offers no pull before or after the
+  upgrade (`ClaimNotResolved`), and a challenger that already pulled cannot
+  pull again (`AlreadyClaimedPayout`).

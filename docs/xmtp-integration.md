@@ -55,7 +55,7 @@ Base URL: `https://docs.xmtp.org`
 | File | Role |
 |------|------|
 | [`app/layout.tsx`](../app/layout.tsx) | `WalletProvider` wraps `{children}` + Toaster; the entire app tree has wallet context. |
-| [`lib/wallet.tsx`](../lib/wallet.tsx) | Context: `address`, `isConnected`, `connect`, `disconnect`, `error`; Stellar Wallets Kit on Stellar Testnet (connector picker; no chain-switch request exists on Stellar). |
+| [`lib/wallet.tsx`](../lib/wallet.tsx) | Context: `address`, `isConnected`, `connect`, `disconnect`, `error`, `sessionRevision`; Stellar Wallets Kit on Stellar Testnet (connector picker; no chain-switch request exists on Stellar). |
 
 **XMTP implication, and the one deliberate exception in this codebase:** XMTP's own
 auth handshake needs a protocol-level signing identity that is not Stellar-shaped,
@@ -81,12 +81,14 @@ lib/xmtp/
   XmtpProvider.tsx        # React context: Client.create / close / states
   failure-state.ts        # failure classification + retry policy (no SDK)
   vs-chat-eligibility.ts  # 1v1 accepted rules + peer resolution (no SDK)
+  conversation-binding.ts # market-context review before a hub conversation opens (no SDK)
   optimistic-send.ts      # remote + pending message merge (Step 7)
   index.ts                # safe barrel: re-exports config only
 components/xmtp/
   VsXmtpPanel.tsx         # DM panel + messages + stream + optimistic send (Steps 5–7)
   XmtpFailureNotice.tsx   # shared failure + retry notice (accessibility, i18n)
   MessagesHub.tsx         # /messages hub: list claims with active XMTP chat
+  ConversationBindingReview.tsx # review panel shown before a hub conversation opens
 ```
 
 Import **`XmtpProvider` and `useXmtp`** from `@/lib/xmtp/XmtpProvider` (not from `index.ts`) to avoid accidentally loading the SDK in Server Components.
@@ -208,18 +210,46 @@ Every failing state also sets `failure` (an `XmtpFailure` from `lib/xmtp/failure
 - **No claims** for user: empty state with CTA to Explore / Challenge.
 - **Claims but none XMTP-eligible** (not accepted 1v1, multi-challenger, etc.): notice + list with i18n reason.
 - **Active chats:** links to `/vs/[id]#mimir-xmtp-vs-chat` for claims passing `canOpenVsXmtpChat`.
+- The hub reports wallet message-signing capability separately from XMTP transport state. A wallet that cannot sign the one-time XMTP identity setup is not reported as a transport outage.
+- Privacy boundary: message text is end-to-end encrypted and sent through XMTP, not received or stored by Mimir. XMTP may retain encrypted messages; duel state and wallet addresses remain public on-chain, and the peer can read sent messages.
+
+**Account changes and private content (#937)**
+
+| Rule | Implementation |
+|------|----------------|
+| Rows fetched for one account never render for another, including while the next fetch is in flight | `lib/xmtp/messages-hub-state.ts` — `messagesHubVisibleThreads` |
+| The thread panel renders only while the selected private context still belongs to the connected account and has not passed its expiry | `lib/xmtp/messages-hub-state.ts` — `resolveMessagesHubPrivateContext`; gate in `components/xmtp/MessagesHub.tsx` |
+| Drafts are scoped per account and peer | `lib/xmtp/draft-store.ts` — `mimir.xmtp.draft.v1:<wallet>:<peer>` |
+| Failure fixtures are deterministic | `tests/fixtures/xmtp/message-hub-failures.ts`, `tests/node/messages-hub-failures.test.ts` |
+
+A wallet switch does not unmount the hub, so the previous account's rows are derived away instead of being cleared in an effect: `messagesHubVisibleThreads` returns nothing unless the loaded rows carry the current address. The private-context check runs before rendering `VsXmtpPanel` (the only place message bodies appear), so an account switch hides the panel even if the selection state has not been reset yet. The same fixtures cover each transport outcome and an expired context.
+
+**Market-context binding review (#928)**
+
+Selecting a live channel in the hub no longer opens the conversation directly. The chat panel first shows a review of the market (`VS #id` and question) and both participants (the connected account and the on-chain counterpart), and `VsXmtpPanel` mounts only after the user presses **Start private chat**.
+
+| Rule | Implementation |
+|------|----------------|
+| Review values come from the rows fetched for the connected account, never from the URL | `lib/xmtp/conversation-binding.ts` — `buildConversationBindingReview` (refuses rows loaded for another account, unknown or ineligible markets, non-participants) |
+| A confirmation is a fingerprint of what was reviewed (version, market id, viewer, peer, state, question) | `confirmConversationBinding` |
+| The conversation opens only while the confirmation matches the current selection, account and trusted rows; otherwise the review is shown again with the reason | `resolveConversationBinding` (`not_confirmed`, `selection_changed`, `account_changed`, `context_changed`); gate in `components/xmtp/MessagesHub.tsx` |
+| Optional deep link `/messages?vs=<id>&peer=<address>` is an untrusted hint: it can preselect a thread for review, never open it; a hint that disagrees with trusted context opens nothing and shows a notice | `parseConversationNavigationHint`, `resolveConversationNavigationHint` (`malformed_hint`, `market_not_found`, `not_eligible`, `not_participant`, `peer_mismatch`, `context_not_loaded`) |
+| Review panel | `components/xmtp/ConversationBindingReview.tsx`; strings under `messagesHub.binding*` in `messages/en.json` |
+| Tests | `tests/node/xmtp-conversation-binding.test.ts` |
+
+Existing behaviour is unchanged otherwise: `/messages` without query parameters works as before, non-eligible ("Other duels") rows render as before, and the `/vs/[id]` detail-page panel is not affected.
 
 ## 12. Step 7 — Done ✓ (optimistic send)
 
 | Deliverable | Location |
 |-------------|----------|
 | Remote + pending message merge | [`lib/xmtp/optimistic-send.ts`](../lib/xmtp/optimistic-send.ts) — `mergeThreadDisplayRows`, `OptimisticPendingMessage` |
-| Panel | [`components/xmtp/VsXmtpPanel.tsx`](../components/xmtp/VsXmtpPanel.tsx) — draft cleared on send, `sendText(text, true)`, dedup by `serverMessageId` vs stream |
+| Panel | [`components/xmtp/VsXmtpPanel.tsx`](../components/xmtp/VsXmtpPanel.tsx) — draft cleared on send, acknowledgement-aware `sendText(text, true)`, dedup by `serverMessageId` vs stream |
 
 **Behavior**
 - Message bubble appears instantly; SDK sends with `isOptimistic: true`.
-- After `sendText`, the returned ID is saved; when the thread stream receives the same `DecodedMessage.id`, the pending row is removed (no duplicate).
-- Send failure: pending row removed and a `send_failed` notice appears **with the text restored to the draft**, so a failed message can be resent instead of being retyped.
+- Before transport acknowledgement, the bubble says **Sending**. Only after `sendText` resolves does it say XMTP accepted the message; this is not a claim that the peer received or read it. When the thread stream receives the same `DecodedMessage.id`, the pending row is removed (no duplicate).
+- Send failure: pending row removed and the text is **restored to the draft**. A failure that is definite (rate limit, unreachable peer, signer problems) shows the `send_failed` notice; one where delivery cannot be known (network drop, timeout, lost stream, unknown) switches the composer to **uncertain send** instead (see 12.2), so the message is not posted twice.
 
 ---
 
@@ -246,6 +276,32 @@ Every failing state also sets `failure` (an `XmtpFailure` from `lib/xmtp/failure
 - **`blocked_by_tab` has a real Retry button.** The old copy promised an automatic reconnect, which only happens if the other tab broadcasts its release; a forced tab close never broadcasts.
 
 **No money, permissions or contracts** are touched anywhere in this path. XMTP is message transport; the chain remains the source of truth.
+
+---
+
+## 12.2 Reconnection states and draft persistence (#933)
+
+| Deliverable | Location |
+|-------------|----------|
+| State machine (pure, node-testable) | [`lib/xmtp/reconnection-state.ts`](../lib/xmtp/reconnection-state.ts) — `reduceMessagingReconnection`, `describeMessagingReconnection`, `classifySendFailure` |
+| Draft store | [`lib/xmtp/draft-store.ts`](../lib/xmtp/draft-store.ts) — `readXmtpDraft` / `writeXmtpDraft` / `clearXmtpDraft` |
+| Panel | [`components/xmtp/VsXmtpPanel.tsx`](../components/xmtp/VsXmtpPanel.tsx) — `role="status"` line above the composer (`data-reconnection-status`) |
+| i18n | `messages/en.json` → **`xmtpVs`** (`reconnectConnecting`, `reconnectReady`, `reconnectUnavailable`, `reconnectUncertainSend`, `reconnectUncertainDismiss`) |
+| Tests | [`tests/node/xmtp-reconnection-state.test.ts`](../tests/node/xmtp-reconnection-state.test.ts) |
+
+**States shown to the user**
+
+| Status | When | Send |
+|--------|------|------|
+| `connecting` | Provider idle / initializing, or between a disconnect and the next attempt | disabled, draft editable |
+| `ready` | Client ready | enabled |
+| `unavailable` | Transport error (network, timeout, …) | disabled, draft editable |
+| `uncertain_send` | A send failed in a way where delivery cannot be known | follows the transport |
+
+**Rules**
+- **`uncertain_send` is sticky across reconnects.** Getting the connection back says nothing about whether the earlier message arrived. It clears when the user dismisses it, a later send is accepted, or the conversation changes.
+- **Drafts never need a signature.** Drafts are stored in `sessionStorage` under `mimir.xmtp.draft.v1:<wallet>:<peer>` (lower-cased), not under the XMTP inbox id, so a draft is restored before the client reconnects and without a wallet prompt. They are tab-scoped and dropped when the tab closes; stored drafts are capped at 4000 characters, and storage errors are ignored (the in-memory draft stays).
+- Reconnecting reuses the cached XMTP identity, so it does not re-prompt the wallet either (see 12.1: declined signatures are never retried unattended).
 
 ---
 

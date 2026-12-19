@@ -3,7 +3,7 @@
  *
  * Four kinds of caller reach these routes and they need different things checked.
  * Before this, each route decided for itself — which is how one of them ends up
- * reading a secret from the wrong header, or forgetting a rate limit, and nobody
+ * reading a secret from the wrong header, or forgeeting a rate limit, and nobody
  * notices because there is no single place to look.
  *
  *   public_read        anyone, including an OG scrapper with no session
@@ -13,7 +13,7 @@
  *
  * The rules that make this worth having:
  *
- *  - `**A tier declares its requirements; a route only names its tier.** A route
+ *  - **A tier declares its requirements; a route only names its tier.** A route
  *    cannot accidentally be laxer than its tier, because it does not get to
  *    choose.
  *  - **Money- or authority-changing calls demand an idempotency key** at any tier
@@ -41,6 +41,25 @@ export type AccessTier = (typeof ACCESS_TIERS)[number];
 
 export function isAccessTier(value: string): value is AccessTier {
   return (ACCESS_TIERS as readonly string[]).includes(value);
+}
+
+/**
+ * Reject repeated scalar query parameters that carry conflicting values.
+ *
+ * A scalar parameter repeated with identical values is tolerated; repeated with
+ * differing values it is ambiguous, so we refuse with a stable field-level error
+ * rather than silently trusting the first or last occurrence.
+ */
+export function assertScalarQueryParam(
+  name: string,
+  values: readonly string[] | string | undefined,
+): ApiErrorResult | null {
+  if (values === undefined || typeof values === "string") return null;
+  const distinct = new Set(values);
+  if (distinct.size > 1) {
+    return apiError("invalid_request", `query parameter "${name}" was repeated with conflicting values`);
+  }
+  return null;
 }
 
 export interface TierPolicy {
@@ -240,7 +259,7 @@ export async function authorizeRequest(
  * mistake is caught where the route is declared instead of only when a request
  * happens to arrive.
  */
-export function assertTierCanmutate(tier: AccessTier): void {
+export function assertTierCanMutate(tier: AccessTier): void {
   if (tier === "public_read") {
     throw new Error("public_read routes cannot move value or change authority");
   }

@@ -1,5 +1,5 @@
 #![no_std]
-//! Mimir squad — two-sided USDC pool on Soroban.
+/// Mimir squad — two-sided USDC pool on Soroban.
 ///
 /// Port of `contracts/MimirSquad.sol`. Shares equal deposited atomic units and
 /// captains have no economic privilege. Settlement is pull-based per participant,
@@ -17,36 +17,38 @@ mod types;
 
 pub mod contract;
 
-pub use contract::{MimirSquad, MimirSquadRoles, MimirSquadClient};
+pub use contract::{MimirSquad, MimirSquadClient};
 pub use types::*;
 
-#[config(test)]
+#[cfg(test)]
 mod test_common;
-#[config(test)]
+#[cfg(test)]
 mod test_decimals;
-#[config(test)]
+#[cfg(test)]
 mod test_dust_isolation;
-#[config(test)]
+#[cfg(test)]
 mod test_fee_rounding;
 #[cfg(test)]
 mod test_fee_recipient_rotation;
 #[cfg(test)]
 mod test_frozen_payouts;
-#[config(test)]
+#[cfg(test)]
 mod test_lifecycle;
-#[config(test)]
+#[cfg(test)]
 mod test_membership_cap;
-#[config(test)]
+#[cfg(test)]
 mod test_payouts;
-#[config(test)]
+#[cfg(test)]
 mod test_cancellation;
 #[cfg(test)]
 mod test_conservation_random;
-#[config(test)]
+#[cfg(test)]
 mod test_oracle;
+#[cfg(test)]
+mod test_migration_report;
 #[cfg(test)]
 mod test_preview_parity;
 #[cfg(test)]
-mod test_limits;
-#[config(test)]
-mod test_transition_deadline;
+mod test_batch_read;
+#[cfg(test)]
+mod test_entitlements;

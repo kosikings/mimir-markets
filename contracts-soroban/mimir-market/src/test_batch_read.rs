@@ -53,6 +53,56 @@ fn sdk_addrs(f: &Fixture, addrs: &[soroban_sdk::Address]) -> Vec<soroban_sdk::Ad
     v
 }
 
+// ── limits ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn contract_limits_expose_max_batch_size_and_version() {
+    let f = Fixture::new(0, 0);
+    let limits = f.client().get_contract_limits();
+
+    assert_eq!(
+        limits.max_batch_size, MAX_BATCH_SIZE,
+        "reported batch limit must match the enforced constant"
+    );
+    assert!(limits.version >= 1, "response must carry a schema version");
+}
+
+#[test]
+fn contract_limits_match_enforced_batch_boundary() {
+    // The advertised limit must be exactly the boundary the contract enforces:
+    // a batch of `max_batch_size` is accepted, one more is rejected.
+    let f = Fixture::new(0, 0);
+    let limits = f.client().get_contract_limits();
+
+    let claim_ids = create_claims(&f, limits.max_batch_size);
+    let ok = f.client().try_get_claims_batch(&sdk_ids(&f, &claim_ids));
+    assert!(ok.is_ok(), "advertised max batch size must be accepted");
+
+    let mut over = claim_ids.clone();
+    over.push(999_999);
+    let rejected = f.client().try_get_claims_batch(&sdk_ids(&f, &over));
+    let inner = rejected
+        .expect_err("one past advertised limit must fail")
+        .unwrap_or_else(|e| panic!("expected contract error: {:?}", e));
+    assert_eq!(inner, Error::BatchTooLarge);
+}
+
+#[test]
+fn contract_limits_is_read_only() {
+    let f = Fixture::new(0, 0);
+    let claim_ids = create_claims(&f, 2);
+    let balance_before = f.escrow_balance();
+
+    let _ = f.client().get_contract_limits();
+
+    assert_eq!(
+        balance_before,
+        f.escrow_balance(),
+        "reading limits must not touch escrow"
+    );
+    let _ = f.client().get_claim(&claim_ids[0]);
+}
+
 // ── positive ──────────────────────────────────────────────────────────────────
 
 #[test]
@@ -482,9 +532,15 @@ fn withdrawable_batch_output_order_mirrors_input() {
     let c = f.user(10 * USDC);
 
     // Park distinct balances on each address.
-    f.client().add_withdrawable(&a, &(1 * USDC));
-    f.client().add_withdrawable(&b, &(2 * USDC));
-    f.client().add_withdrawable(&c, &(3 * USDC));
+    f.env.as_contract(&f.contract_id, || {
+        crate::storage::add_withdrawable(&f.env, &a, 1 * USDC);
+    });
+    f.env.as_contract(&f.contract_id, || {
+        crate::storage::add_withdrawable(&f.env, &b, 2 * USDC);
+    });
+    f.env.as_contract(&f.contract_id, || {
+        crate::storage::add_withdrawable(&f.env, &c, 3 * USDC);
+    });
 
     let addrs = sdk_addrs(&f, &[c.clone(), a.clone(), b.clone()]);
     let out = f.client().get_withdrawable_batch(&addrs);
@@ -501,7 +557,9 @@ fn withdrawable_batch_unknown_addresses_return_zero() {
     let known = f.user(10 * USDC);
     let unknown = f.user(10 * USDC);
 
-    f.client().add_withdrawable(&known, &(5 * USDC));
+    f.env.as_contract(&f.contract_id, || {
+        crate::storage::add_withdrawable(&f.env, &known, 5 * USDC);
+    });
 
     let addrs = sdk_addrs(&f, &[unknown.clone(), known.clone(), unknown.clone()]);
     let out = f.client().get_withdrawable_batch(&addrs);
@@ -566,8 +624,12 @@ fn withdrawable_batch_matches_individual_get_withdrawable() {
     let b = f.user(10 * USDC);
     let c = f.user(10 * USDC);
 
-    f.client().add_withdrawable(&a, &(7 * USDC));
-    f.client().add_withdrawable(&c, &(11 * USDC));
+    f.env.as_contract(&f.contract_id, || {
+        crate::storage::add_withdrawable(&f.env, &a, 7 * USDC);
+    });
+    f.env.as_contract(&f.contract_id, || {
+        crate::storage::add_withdrawable(&f.env, &c, 11 * USDC);
+    });
 
     let addrs = sdk_addrs(&f, &[a.clone(), b.clone(), c.clone()]);
     let out = f.client().get_withdrawable_batch(&addrs);

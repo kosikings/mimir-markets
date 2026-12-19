@@ -1,5 +1,9 @@
 /**
- * Dedupe helpers for the market-creator worker.
+ * Market-creator worker entry point.
+ *
+ * Checkpoint binding: index checkpoints must match the configured network and
+ * contract identities before they are trusted. A mismatched checkpoint is
+ * rejected and the last trusted projection is preserved.
  *
  * Extracted from index.ts so they can be unit-tested offline. Behaviour is
  * unchanged: the worker imports these and the tests pin the normalization and
@@ -50,10 +54,23 @@ import { requireEnv, requireAnyLLMKey, applyWorkerGeminiKey } from "../../lib/ag
 import { callLLM, activeLLMProvider, activeLLMModel, activeLLMKeyFingerprint, pickGeminiModel, extractJson } from "../../lib/llm";
 import { INJECTION_GUARD, fenceUntrusted } from "../../lib/prompt-safety";
 import { fetchLaunchEvents, fetchWeatherEvents, type LaunchEvent, type WeatherEvent } from "./sources";
-import { fetchCryptoEvents, fetchSportsEvents, fetchStockEvents, type CryptoEvent, type SportEvent, type StockEvent } from "./sources";
-import { extractUsdThresholds, cryptoThresholdReason, formatUsd } from "./thresholds";
-import { filterDuplicateCandidates, buildCandidateSignature, normalizeComparableText, normalizeResolutionUrl, type ExistingClaimSignature } from "./dedupe";
-import { draftClaimCandidates } from "./drafting";
+import { extractUsdThresholds } from "./thresholds";
+import {
+  filterDuplicateCandidates,
+  buildCandidateSignature,
+  buildDeduplicationIdentity,
+  computeStatementDigest,
+  DurableIntentStore,
+  normalizeComparableText,
+  normalizeResolutionUrl,
+  type ExistingClaimSignature,
+} from "./dedupe";
+import {
+  reviewStatementRevision,
+  verifyStatementForSigning,
+  type ClaimCandidate as DraftClaimCandidate,
+  type StatementRevisionReview,
+} from "./drafting";
 import {
   cancelClaim,
   createClaim as createClaimOnChain,
@@ -108,9 +125,7 @@ import { reconcileSettlements } from "../../lib/server/settlement-index";
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const CONTRACT_ID         = requireMarketContractId();
-const CREATOR_STAKE_USDC = Number(
-  process.env.CREATOR_STAKE_USDC ?? "2"
-);
+const CREATOR_STAKE_USDC = Number(process.env.CREATOR_STAKE_USDC ?? "2");
 const MAX_CLAIMS_PER_RUN  = Number(process.env.MAX_CLAIMS_PER_RUN ?? "5");
 const MAX_ACTIVE_CLAIMS   = Number(process.env.MAX_ACTIVE_CLAIMS ?? "30");
 const RUN_INTERVAL_HOURS  = Number(process.env.RUN_INTERVAL_HOURS ?? "6");
@@ -144,6 +159,11 @@ const MIN_QUALITY_SCORE   = 70; // 0-100
 // Proposal-only until shadow precision has been measured against human review.
 // Opt-in rather than opt-out: the default has to be the safe one.
 const SHADOW_MODE         = process.env.MARKET_CREATOR_AUTONOMOUS !== "1";
+// Dry run runs the full pipeline but blocks every paid/mutating side effect:
+// no create_claim, no cancel transactions, no x402 preflight payments.
+const DRY_RUN             = isMarketCreatorDryRun(process.env);
+const SIDE_EFFECTS        = creatorSideEffectPolicy(DRY_RUN);
+const DEFAULT_MAX_CHALLENGERS = Number(process.env.MARKET_CREATOR_MAX_CHALLENGERS ?? "10");
 /** U+001F, so a proposal id cannot be forged by a question containing the joiner. */
 const UNIT_SEPARATOR = String.fromCharCode(0x1f);
 
@@ -231,12 +251,57 @@ const PREFLIGHT_DELAY_MS = Number(process.env.MARKET_CREATOR_PREFLIGHT_DELAY_MS 
 requireEnv(["CREATOR_SECRET"]);
 requireAnyLLMKey();
 
-// ── Clients ───────────────────────────────────────────────────────────────────
+// Durable creation intents; persisted to disk when MARKET_CREATOR_STATE_DIR is set.
+const INTENT_STORE = new DurableIntentStore({
+  stateDir: process.env.MARKET_CREATOR_STATE_DIR,
+});
+
 const CREATOR        = getCreatorWallet();
 const CREATOR_ADDR   = CREATOR.address;
 const CREATOR_PAYER  = payingWalletFor(CREATOR);
 
 // ── Types ─────────────────────────────────────────────────────────────────────
+/**
+ * The candidate shape this worker prompts the LLM for (positions, market type,
+ * relative deadline), on top of the reviewed-statement fields the revision
+ * step binds before signing.
+ */
+interface ClaimCandidate extends DraftClaimCandidate {
+  creatorPosition:  string;
+  counterPosition:  string;
+  category:         string;
+  marketType:       string;
+  settlementRule:   string;
+  deadlineHours:    number;
+  qualityScore:     number;
+  sourceType:       string;
+  /** Absolute deadline (unix seconds) fixed when the statement is reviewed. */
+  deadlineSeconds?: number;
+}
+
+interface SportEvent {
+  id:            string;
+  name:          string;
+  startDate:     string;  // ISO 8601
+  startMs:       number;  // epoch ms (NaN if unparseable)
+  resolutionUrl: string;
+  status:        string;
+}
+
+interface CryptoEvent {
+  id:            string;  // coingecko slug (e.g. "bitcoin")
+  name:          string;
+  symbol:        string;
+  resolutionUrl: string;
+  priceUsd:      number;
+}
+
+interface StockEvent {
+  symbol:        string;  // ticker (e.g. "AAPL")
+  name:          string;
+  resolutionUrl: string;  // stockanalysis.com page (oracle scrapes price/day change)
+}
+
 function formatUsd(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return "unknown";
   if (value >= 1000) return value.toLocaleString("en-US", { maximumFractionDigits: 0 });
@@ -244,37 +309,7 @@ function formatUsd(value: number): string {
   return value.toLocaleString("en-US", { maximumFractionDigits: 4 });
 }
 
-export function extractUsdThresholds(text: string): number[] {
-  const thresholds: number[] = [];
-  const seen = new Set<string>();
-  const patterns = [
-    /\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s*([kKmMbBtT]))?/g,
-    /\b([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:USD|US dollars?|dollars?)\b/gi,
-  ];
-
-  for (const pattern of patterns) {
-    for (const match of text.matchAll(pattern)) {
-      const raw = match[1]?.replace(/,/g, "");
-      const parsed = Number(raw);
-      if (!Number.isFinite(parsed) || parsed <= 0) continue;
-      const suffix = match[2]?.toLowerCase();
-      const multiplier = suffix === "k" ? 1_000
-        : suffix === "m" ? 1_000_000
-        : suffix === "b" ? 1_000_000_000
-        : suffix === "t" ? 1_000_000_000_000
-        : 1;
-      const value = parsed * multiplier;
-      const key = value.toString();
-      if (!seen.has(key)) {
-        seen.add(key);
-        thresholds.push(value);
-      }
-    }
-  }
-
-  return thresholds;
-}
-
+/** Live-price guard: at least one USD threshold must sit within the configured ratio band of the current price. */
 export function cryptoThresholdReason(candidate: ClaimCandidate, event: CryptoEvent): string | null {
   if (!Number.isFinite(event.priceUsd) || event.priceUsd <= 0) {
     return `missing live CoinGecko price for ${event.symbol}`;
@@ -284,7 +319,7 @@ export function cryptoThresholdReason(candidate: ClaimCandidate, event: CryptoEv
     candidate.question,
     candidate.settlementRule,
   ].join("\n");
-  const thresholds = extractUsdThresholds(text);
+  const thresholds = extractUsdThresholds(text).map((t) => t.value);
   if (thresholds.length === 0) return "no explicit USD price threshold found";
 
   const low = event.priceUsd * CRYPTO_MIN_THRESHOLD_RATIO;
@@ -426,6 +461,7 @@ async function fetchCryptoEvents(): Promise<{ text: string; events: CryptoEvent[
 // sport/league. Live games make deadline math uncertain and finished games
 // resolve immediately — both are dead inventory, so we keep only `pre` state.
 const SPORTS_POST_GAME_BUFFER_MS = 4 * 3600 * 1000;
+const MAX_DEADLINE_HOURS = 72;
 
 async function fetchEspnScoreboard(
   url: string,
@@ -542,7 +578,7 @@ async function draftClaimCandidates(sourceData: {
       `- [sports] "${e.name}" (gameId=${e.id}, starts=${e.startDate}) → ${e.resolutionUrl}`
     ),
     ...sourceData.cryptoEvents.map((c) =>
-      `- [crypto] "${c.name}" (${c.symbol}, current=$${formatUsd(c.priceUsd)}) -> ${c.resolutionUrl}`
+      `- [crypto] "${c.name}" (${c.symbol}, current=${formatUsd(c.priceUsd)}) -> ${c.resolutionUrl}`
     ),
     ...sourceData.weatherEvents.map((w) =>
       `- ${w.resolutionUrl}  (weather: ${w.city} high ${w.forecastHighC}C on ${w.targetDate})`),
@@ -749,6 +785,7 @@ Return a JSON array of ${MAX_CLAIMS_PER_RUN} candidates. Output JSON only.`;
   });
 }
 
+
 // ── Create claim on-chain ─────────────────────────────────────────────────────
 
 /**
@@ -763,7 +800,33 @@ Return a JSON array of ${MAX_CLAIMS_PER_RUN} candidates. Output JSON only.`;
 async function createClaim(candidate: ClaimCandidate): Promise<string | null> {
   // Floor the WHOLE expression: sports candidates get kickoff-pinned
   // fractional deadlineHours, and the contract takes whole seconds.
-  const deadline = Math.floor(Date.now() / 1000 + candidate.deadlineHours * 3600);
+  const deadline =
+    typeof candidate.deadlineSeconds === "number" && Number.isFinite(candidate.deadlineSeconds)
+      ? candidate.deadlineSeconds
+      : Math.floor(Date.now() / 1000 + candidate.deadlineHours * 3600);
+
+  const reviewCheck = verifyStatementForSigning(
+    {
+      ...candidate,
+      deadline: candidate.deadline ?? deadline,
+    },
+    candidate.revisionReview,
+  );
+  if (!reviewCheck.ok) {
+    console.warn(
+      `[market-creator] Reject signing — statement revision verification failed (${reviewCheck.reason}): ${reviewCheck.error ?? "reviewed statement changed"}`,
+    );
+    return null;
+  }
+
+  // The creation intent must be persisted (and unchanged) before signing; fail closed.
+  const intentId = buildDeduplicationIdentity(candidate);
+  try {
+    INTENT_STORE.prepareForSigning(intentId, computeStatementDigest(candidate));
+  } catch (err) {
+    console.warn(`[market-creator] Reject signing — ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
 
   const params: CreateClaimParams = {
     question:              candidate.question,
@@ -776,7 +839,7 @@ async function createClaim(candidate: ClaimCandidate): Promise<string | null> {
     market_type:           candidate.marketType,
     odds_mode:             "pool",
     settlement_rule:       candidate.settlementRule,
-    max_challengers:       100,
+    max_challengers:       DEFAULT_MAX_CHALLENGERS,
     visibility:            "public",
     agent_owner_recipient: FEE_RECIPIENT,
   };
@@ -802,24 +865,11 @@ async function createClaim(candidate: ClaimCandidate): Promise<string | null> {
   }
 
   try {
-    const rawResult = await withBackoff("market_creator", () => createClaimOnChain(CREATOR.signer, {
-      question:              candidate.question,
-      creator_position:      candidate.creatorPosition,
-      counter_position:      candidate.counterPosition,
-      resolution_url:        candidate.resolutionUrl,
-      deadline,
-      stake_amount:          CREATOR_STAKE_USDC,
-      category:              candidate.category,
-      market_type:           candidate.marketType,
-      odds_mode:             "pool",
-      settlement_rule:       candidate.settlementRule,
-      max_challengers:       DEFAULT_MAX_CHALLENGERS,
-      visibility:            "public",
-      agent_owner_recipient: FEE_RECIPIENT,
-    }), { policy: CREATOR_BACKOFF });
+    const rawResult = await withBackoff("market_creator", () => createClaimOnChain(CREATOR.signer, params), { policy: CREATOR_BACKOFF });
     const result = rawResult as { claimId: number; txHash: string; explorerUrl?: string } | undefined;
     if (!result) return null;
     console.log(`[market-creator]   claim id #${result.claimId}`);
+    INTENT_STORE.markCreated(intentId, result.claimId, result.txHash);
     return result.explorerUrl ?? result.txHash;
   } catch (err) {
     if (err instanceof BackoffError) {
@@ -964,19 +1014,18 @@ async function recordProposal(
   candidate: ClaimCandidate,
   disposition: "create" | "shadow",
 ): Promise<string | null> {
-  const deadline = Math.floor(Date.now() / 1000) + Math.round(candidate.deadlineHours * 3600);
+  const deadline =
+    typeof candidate.deadlineSeconds === "number" && Number.isFinite(candidate.deadlineSeconds)
+      ? candidate.deadlineSeconds
+      : Math.floor(Date.now() / 1000) + Math.round(candidate.deadlineHours * 3600);
   const mode = toCanonicalMode({
     marketType: candidate.marketType,
     oddsMode: "pool",
     maxChallengers: DEFAULT_MAX_CHALLENGERS,
   });
-  // Deterministic id from the market's identity, so a retried run inserts nothing
-  // new — shadow precision must not be measured against duplicates.
-  const proposalId = sha256Hex(
-    [candidate.question, candidate.resolutionUrl, String(deadline), candidate.category].join(
-      UNIT_SEPARATOR,
-    ),
-  );
+  // Deterministic deduplication identity from canonical statement terms, so a
+  // retried run inserts nothing new — shadow precision must not be measured against duplicates.
+  const proposalId = buildDeduplicationIdentity(candidate);
 
   try {
     await insertMarketProposal({
@@ -998,7 +1047,7 @@ async function recordProposal(
         maxChallengers: DEFAULT_MAX_CHALLENGERS,
         challengerPayoutBps: 0,
       },
-      context_pack_hash: null,
+      context_pack_hash: candidate.statementDigest ?? null,
       resolution_url: candidate.resolutionUrl,
       settlement_rule: candidate.settlementRule,
       deadline,
@@ -1147,10 +1196,36 @@ async function run(): Promise<void> {
     return;
   }
 
-  const approvedCandidates = await applyCouncilPreflight(candidates);
+  const preflightCandidates = await applyCouncilPreflight(candidates);
+
+  if (preflightCandidates.length === 0) {
+    console.log("[market-creator] No candidates passed council preflight this run.");
+    return;
+  }
+
+  const approvedCandidates: ClaimCandidate[] = [];
+  for (const candidate of preflightCandidates) {
+    const deadlineSeconds = Math.floor(Date.now() / 1000 + candidate.deadlineHours * 3600);
+    try {
+      const review = reviewStatementRevision({
+        ...candidate,
+        deadline: new Date(deadlineSeconds * 1000).toISOString(),
+      });
+      approvedCandidates.push({
+        ...candidate,
+        ...review.candidate,
+        deadlineSeconds,
+        revisionReview: review,
+      });
+    } catch (err) {
+      console.warn(
+        `[market-creator] Drop candidate failing statement revision review: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
 
   if (approvedCandidates.length === 0) {
-    console.log("[market-creator] No candidates passed council preflight this run.");
+    console.log("[market-creator] No candidates passed statement revision review this run.");
     return;
   }
 
@@ -1171,7 +1246,7 @@ async function run(): Promise<void> {
     });
     if (!exposureGate.allowed) {
       console.log(
-        `[market-creator] Exposure cap blocks further creates — ${exposureGate.blockedBy} ` +
+        `[market-creator] Exposure cap blocks further creates [decision_code: global_exposure_exceeded] — ${exposureGate.blockedBy} ` +
           `(policy max ${CREATOR_POLICY.maxOpenExposureUsdc} USDC).`,
       );
       break;
@@ -1199,9 +1274,29 @@ async function run(): Promise<void> {
       categoryEnabled: isCategoryEnabled(candidate.category),
     });
     if (!categoryGate.allowed) {
-      console.log(`[market-creator] Per-category cap blocks this candidate — ${categoryGate.blockedBy}`);
+      const decisionCode =
+        categoryGate.reason === "cap_exceeded"
+          ? "category_budget_exhausted"
+          : categoryGate.reason === "category_disabled"
+            ? "category_disabled"
+            : "category_cap_invalid";
+      console.log(
+        `[market-creator] Per-category cap blocks this candidate [${decisionCode}] — ${categoryGate.blockedBy}`,
+      );
       continue;
     }
+
+    // Reconcile ambiguous or retried submissions before proceeding to create.
+    const reconciliation = INTENT_STORE.reconcile(candidate, joinableClaims);
+    if (reconciliation.action === "reconcile" || reconciliation.action === "duplicate") {
+      console.log(
+        `[market-creator] Reconciled ambiguous submission (${reconciliation.matchedBy ?? "duplicate"}): ` +
+          `"${candidate.question.slice(0, 60)}..." -> intent ${reconciliation.intentId}`,
+      );
+      continue;
+    }
+    // Persist the reviewed intent digest before signing.
+    INTENT_STORE.persistReviewedDigest(candidate, computeStatementDigest(candidate));
 
     // Record the decision in the canonical schema BEFORE acting on it (§10.4), so
     // a run that dies mid-create still leaves the proposal it was acting on.

@@ -1,4 +1,4 @@
-/*
+/**
  * Public operational status surface.
  *
  * Exposes comprehensive, privacy-safe operational telemetry, deployment status,
@@ -12,16 +12,14 @@
  */
 
 import { NextResponse } from "next/server";
+import type { ObservationFreshness } from "@/lib/api/schema";
 
-import {
-  getClaimCount,
-  getSettlementBacklog,
-  getSyncMeta,
-  isDbConfigured,
-} from "@/lib/db";
+import { getSettlementBacklog, getSyncMeta, isDbConfigured } from "@/lib/db";
+import { getClaimCount } from "@/lib/contract";
 import {
   evaluateOperationalStatusReport,
   operationalHttpStatus,
+  type OperationalStatusReport,
 } from "@/lib/ops/operational-status";
 import { readFailureWindow, readWorkerBeats } from "@/lib/ops/heartbeat";
 import type { HealthSnapshot } from "@/lib/ops/health";
@@ -30,31 +28,50 @@ export const dynamic = "force-dynamic";
 
 const EMPTY_WINDOW = { attempts: 0, failures: 0 } as const;
 
-export interface IndexLag {
-  claims: number | null;
-  ledgers: number | null;
-  checkedAt: string;
+export type IndexLag = NonNullable<OperationalStatusReport["indexLag"]>;
+
+/**
+ * Observation freshness metadata shared across market feed, detail and
+ * performance endpoints. `ledger` is the trusted on-chain ledger the index has
+ * applied; `observedAt` is when this observation was taken; `gaps` lists known
+ * indexing gaps (e.g. lagging cursors) that consumers should treat as stale.
+ */
+
+export function buildObservationFreshness(
+  lag: IndexLag,
+  trustedLedger: number | null,
+  nowMs: number,
+): ObservationFreshness {
+  const knownGaps: string[] = [];
+  if (lag.claims === null) knownGaps.push("claims.unknown");
+  else if (lag.claims > 0) knownGaps.push("claims.lagging");
+  if (lag.ledgers === null) knownGaps.push("ledgers.unknown");
+  else if (lag.ledgers > 0) knownGaps.push("ledgers.lagging");
+  return {
+    trustedLedger,
+    observedAt: new Date(nowMs).toISOString(),
+    knownGaps,
+  };
 }
 
 async function computeIndexLag(nowMs: number): Promise<IndexLag> {
   const checkedAt = new Date(nowMs).toISOString();
 
-  const [claimCount, claimCursorRaw, ledgerCursorRaw, settlementCursorRaw] =
-    await Promise.all([
-      getClaimCount().catch(() => null),
-      getSyncMeta("claim_cursor").catch(() => null),
-      getSyncMeta("ledger_cursor").catch(() => null),
-      getSyncMeta("settlement_cursor").catch(() => null),
-    ]);
+  const [claimCursorRaw, ledgerCursorRaw, settlementCursorRaw] = await Promise.all([
+    getSyncMeta("claim_cursor").catch(() => null),
+    getSyncMeta("ledger_cursor").catch(() => null),
+    getSyncMeta("settlement_cursor").catch(() => null),
+  ]);
 
-  const claimMaxId = Number(claimCursorRaw ?? "0");
-  const ledgerMaxId = Number(ledgerCursorRaw ?? "0");
-  const settlementCursor = Number(settlementCursorRaw ?? "0");
+  // A cursor that has never been written means the lag is unknown, not zero.
+  // The chain claim count is authoritative; it is read only when there is an
+  // index cursor to compare it against.
+  const claimMaxId = claimCursorRaw === null ? NaN : Number(claimCursorRaw);
+  const claimCount = Number.isFinite(claimMaxId) ? await getClaimCount().catch(() => null) : null;
+  const ledgerMaxId = ledgerCursorRaw === null ? NaN : Number(ledgerCursorRaw);
+  const settlementCursor = settlementCursorRaw === null ? NaN : Number(settlementCursorRaw);
 
-  const claims =
-    claimCount !== null && Number.isFinite(claimMaxId)
-      ? Math.max(0, claimCount - claimMaxId)
-      : null;
+  const claims = claimCount !== null ? Math.max(0, claimCount - claimMaxId) : null;
 
   const ledgers =
     Number.isFinite(ledgerMaxId) && Number.isFinite(settlementCursor)
@@ -102,6 +119,11 @@ export async function GET() {
     ];
 
     report.indexLag = { claims: null, ledgers: null, checkedAt: new Date(nowMs).toISOString() };
+    report.observation = buildObservationFreshness(
+      { claims: null, ledgers: null, checkedAt: new Date(nowMs).toISOString() },
+      null,
+      nowMs,
+    );
 
     return NextResponse.json(report, {
       status: 503,
@@ -143,6 +165,16 @@ export async function GET() {
   });
 
   report.indexLag = indexLag;
+
+  // Trusted ledger is the ledger cursor the index has applied; observation
+  // freshness is shared with feed, detail and performance endpoints.
+  const trustedLedgerRaw = await getSyncMeta("ledger_cursor").catch(() => null);
+  const trustedLedgerNum = Number(trustedLedgerRaw ?? "");
+  report.observation = buildObservationFreshness(
+    indexLag,
+    Number.isFinite(trustedLedgerNum) && trustedLedgerNum > 0 ? trustedLedgerNum : null,
+    nowMs,
+  );
 
   if (backlog === null) {
     report.health.alarms.unshift({

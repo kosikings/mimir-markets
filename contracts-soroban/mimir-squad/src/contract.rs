@@ -1,14 +1,16 @@
 //! Public contract surface. Bodies live in `pool`; this file is the single
 //! `#[contractimpl]` block plus the read-only views.
 
-use soroban_sdk::{contract, contractimpl, Address, Env, String, Vec};
+use soroban_sdk::{contract, contractimpl, Address, BytesN, Env, String, Vec};
 
 use crate::escrow;
 use crate::pool;
 use crate::storage;
 use crate::types::{
-    ClaimResult, Error, Market, PendingOracle, SquadLimits, MAX_BATCH_SIZE, MAX_DURATION,
-    MAX_FEE_BPS, MAX_QUESTION_BYTES, MIN_DURATION,
+    CancelPreview, ClaimResult, EntitlementPage, Error, Market, MigrationCompatibilityReport,
+    PendingOracle, SchemaDescriptor,
+    SettlementReadiness, SquadLimits, MAX_BATCH_SIZE, MAX_DURATION, MAX_FEE_BPS, MAX_QUESTION_BYTES,
+    MIN_DURATION, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 
 #[contract]
@@ -56,6 +58,7 @@ impl MimirSquad {
         pool::withdraw_before_deadline(&env, participant, market_id, side, amount)
     }
 
+    
     pub fn transition_deadline(env: Env, market_id: u64) -> Result<(), Error> {
         pool::transition_deadline(&env, market_id)
     }
@@ -71,6 +74,13 @@ impl MimirSquad {
         pool::cancel_market(&env, market_id)
     }
 
+    /// Read-only preview of the refundable liabilities that `cancel_market`
+    /// would create for `market_id`. Performs no value movement or authority
+    /// changes.
+    pub fn preview_cancel_market(env: Env, market_id: u64) -> Result<CancelPreview, Error> {
+        pool::preview_cancel_market(&env, market_id)
+    }
+
     /// Pull-based payout. Solidity used `msg.sender`; Soroban has no equivalent
     /// for a top-level call, so the claimant is an explicit argument that must
     /// authorize. Returns the net amount transferred.
@@ -80,17 +90,6 @@ impl MimirSquad {
 
     pub fn claim_fees(env: Env) -> Result<i128, Error> {
         pool::claim_fees(&env)
-    }
-
-    /// Pause or unpause the contract. Pausing must never block withdrawals,
-    /// claims, or parked-payout retries; only new deposits and market creation
-    /// are gated by the pause flag.
-    pub fn set_paused(env: Env, paused: bool) -> Result<(), Error> {
-        pool::set_paused(&env, paused)
-    }
-
-    pub fn is_paused(env: Env) -> bool {
-        storage::is_paused(&env)
     }
 
     /// Retry a payout that [`Self::claim`] parked because the transfer trapped
@@ -111,8 +110,23 @@ impl MimirSquad {
         storage::get_market(&env, market_id)
     }
 
-    pub fn get_paused(env: Env) -> bool {
-        storage::is_paused(&env)
+    /// A paginated, read-only window into a market's participant entitlements.
+    ///
+    /// Returns up to `limit` records starting at `offset` (0-based); `limit = 0`
+    /// returns every remaining record. `limit` above `MAX_ENTITLEMENT_PAGE` is
+    /// refused, so one page is always bounded. The roster is ordered `SIDE_A`
+    /// entries first, then `SIDE_B`, each in deposit order, and `total` reports
+    /// the full roster length so a caller can detect the last page.
+    ///
+    /// Read-only: no auth, no token transfer, no state mutation. Amounts are
+    /// exact integer USDC atomic units and match what `claim` would pay now.
+    pub fn get_entitlements_page(
+        env: Env,
+        market_id: u64,
+        offset: u32,
+        limit: u32,
+    ) -> Result<EntitlementPage, Error> {
+        pool::entitlements_page(&env, market_id, offset, limit)
     }
 
     pub fn get_markets_batch(
@@ -131,10 +145,6 @@ impl MimirSquad {
             results.push_back(storage::get_market_opt(&env, id));
         }
         Ok(results)
-    }
-
-    pub fn get_pause_status(env: Env) -> bool {
-        storage::is_paused(&env)
     }
 
     pub fn get_deposit(env: Env, market_id: u64, side: u32, who: Address) -> i128 {
@@ -162,6 +172,22 @@ impl MimirSquad {
         storage::accrued_fees(&env)
     }
 
+    /// Distinct claim status for a wallet on one side of a market.
+    ///
+    /// Returns `(claimable, already_claimed)` as separate fields so callers
+    /// never have to infer state from a zero amount. A wallet with no position
+    /// returns `(0, false)` through this read-only path without erroring.
+    pub fn get_claim_status(
+        env: Env,
+        market_id: u64,
+        side: u32,
+        who: Address,
+    ) -> Result<(i128, bool), Error> {
+        let already_claimed = storage::has_claimed(&env, market_id, side, &who);
+        let claimable = pool::preview_claim(&env, market_id, side, &who)?.net;
+        Ok((claimable, already_claimed))
+    }
+
     /// Payout settled in the ledger but not delivered to one winner, because
     /// the token transfer trapped. `claim_parked_payout` moves it.
     pub fn parked_payout(env: Env, market_id: u64, side: u32, who: Address) -> i128 {
@@ -174,6 +200,30 @@ impl MimirSquad {
 
     pub fn get_oracle(env: Env) -> Result<Address, Error> {
         storage::oracle(&env)
+    }
+
+    /// Storage schema version for indexers.
+    pub fn get_schema_version(_env: Env) -> u32 {
+        SCHEMA_VERSION
+    }
+
+    /// Bounded compatibility descriptor for indexers.
+    pub fn get_schema_descriptor(_env: Env) -> SchemaDescriptor {
+        SchemaDescriptor {
+            schema_version: SCHEMA_VERSION,
+            min_supported_version: MIN_SUPPORTED_SCHEMA_VERSION,
+            usdc_decimals: 7,
+        }
+    }
+
+    /// Returns `Ok(())` only when `required` is a supported schema version;
+    /// any other interpretation is rejected with `UnsupportedSchemaVersion`.
+    pub fn require_schema_version(_env: Env, required: u32) -> Result<(), Error> {
+        if (MIN_SUPPORTED_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&required) {
+            Ok(())
+        } else {
+            Err(Error::UnsupportedSchemaVersion)
+        }
     }
 
     /// Queue an oracle rotation; the current oracle must authorize.
@@ -215,7 +265,7 @@ impl MimirSquad {
     }
 
     pub fn get_pending_fee_recipient(env: Env) -> Option<Address> {
-        storage::pending_fee_recipient(&env)
+        storage::pending_fee_recipient(&env).map(|pending| pending.next)
     }
 
     pub fn get_escrow_balance(env: Env) -> Result<i128, Error> {
@@ -233,7 +283,35 @@ impl MimirSquad {
         }
     }
 
-    pub fn get_paused_flag(env: Env) -> bool {
-        storage::is_paused(&env)
+    /// Read-only settlement readiness for a market. Never mutates state.
+    /// `withdrawal_open` is reported independently of `resolved`, so callers can
+    /// see whether pre-deadline withdrawals remain available. Unknown markets
+    /// return `MarketNotFound` rather than a partial view.
+    pub fn get_settlement_readiness(
+        env: Env,
+        market_id: u64,
+    ) -> Result<SettlementReadiness, Error> {
+        pool::settlement_readiness(&env, market_id)
+    }
+
+    /// Versioned squad settlement manifest. Returns the digest binding the
+    /// winning side, fee policy and pool totals for `market_id`, together with
+    /// the manifest version. Liability totals are exact integer USDC.
+    pub fn get_settlement_manifest(
+        env: Env,
+        market_id: u64,
+    ) -> Result<(u32, BytesN<32>), Error> {
+        pool::settlement_manifest(&env, market_id)
+    }
+
+    /// Read-only migration compatibility report for a live squad pool.
+    ///
+    /// Reports the pool's lifecycle class and the outstanding user liability an
+    /// upgrade must preserve. Never mutates state or moves funds.
+    pub fn get_migration_report(
+        env: Env,
+        market_id: u64,
+    ) -> Result<MigrationCompatibilityReport, Error> {
+        pool::migration_compatibility_report(&env, market_id)
     }
 }

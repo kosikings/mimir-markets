@@ -8,6 +8,25 @@ import type { AgentTradeRow } from "@/lib/agents/performance";
 import type { AgentRecord } from "@/lib/agents/registry";
 import type { SpendPermissionRecord } from "@/lib/agents/spend-permissions";
 import type { CopyAuditRecord, CopyPermission } from "@/lib/copy-trading";
+import { buildProposalBacklogTriage, type ProposalBacklogTriageExport } from "./ops/proposal-triage";
+
+export type { ProposalBacklogTriageExport };
+import {
+  defaultReasonCodeForDecision,
+  isProposalReviewDecision,
+  isProposalReviewReasonCode,
+  type ProposalReviewDecision,
+  type ProposalReviewHistoryRecord,
+  type ProposalReviewReasonCode,
+  type RecordProposalReviewDecisionInput,
+} from "@/lib/proposal-review-history";
+import {
+  enrichProposalWithExpiry,
+  resolveProposalExpiryPolicyRevision,
+  toCanonicalUtc,
+  type EnrichedProposalRow,
+  type ProposalExpiryOptions,
+} from "@/lib/signed-window";
 
 /**
  * ADDRESS INVARIANT — read before touching any statement below.
@@ -477,6 +496,24 @@ export const SCHEMA_STATEMENTS: SqlStatement[] = [
   { sql: "CREATE INDEX IF NOT EXISTS idx_payments_v2_resource ON payments_v2(resource)" },
   { sql: "CREATE INDEX IF NOT EXISTS idx_payments_v2_seller ON payments_v2(seller)" },
   { sql: "CREATE INDEX IF NOT EXISTS idx_payments_v2_tx ON payments_v2(network, transaction_hash, resource)" },
+  { sql: "ALTER TABLE payments_v2 ADD COLUMN IF NOT EXISTS resource_digest TEXT" },
+  { sql: "CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_v2_digest ON payments_v2(network, payment_identifier, resource_digest)" },
+  // Which resource each settled x402 payment bought (lib/x402/fulfillment-receipt.ts).
+  // The primary key makes the binding first-writer-wins: a payment is consumed by
+  // exactly one canonical resource digest, and a lost response can be redelivered
+  // for that resource only, without a second charge.
+  { sql: `CREATE TABLE IF NOT EXISTS x402_fulfillment_receipts (
+    network TEXT NOT NULL,
+    transaction_hash TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    resource_digest TEXT NOT NULL,
+    payer TEXT NOT NULL,
+    amount_atomic NUMERIC(78,0) NOT NULL,
+    settled_at BIGINT NOT NULL,
+    redeliveries INTEGER NOT NULL DEFAULT 0,
+    last_delivered_at BIGINT NOT NULL,
+    PRIMARY KEY(network, transaction_hash)
+  )` },
   // The oracle's classic USDC bonus transfer is outside Soroban settlement.
   // Reserve once before submission; an ambiguous failure stays held for manual
   // reconciliation rather than risking a second transfer after a restart.
@@ -608,6 +645,18 @@ export const SCHEMA_STATEMENTS: SqlStatement[] = [
   { sql: "CREATE INDEX IF NOT EXISTS idx_market_proposals_disposition ON market_proposals(disposition)" },
   { sql: "CREATE INDEX IF NOT EXISTS idx_market_proposals_review_status ON market_proposals(review_status)" },
   { sql: "CREATE INDEX IF NOT EXISTS idx_market_proposals_queued ON market_proposals(queued_at) WHERE review_status = 'queued'" },
+  { sql: `CREATE TABLE IF NOT EXISTS proposal_review_history (
+    id BIGSERIAL PRIMARY KEY,
+    proposal_id TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    recorded_at BIGINT NOT NULL,
+    superseded_by_proposal_id TEXT,
+    actor_id TEXT,
+    private_note TEXT
+  )` },
+  { sql: "CREATE INDEX IF NOT EXISTS idx_proposal_review_history_proposal ON proposal_review_history(proposal_id, recorded_at DESC, id DESC)" },
+  { sql: "CREATE INDEX IF NOT EXISTS idx_proposal_review_history_decision ON proposal_review_history(decision, recorded_at DESC)" },
   { sql: `CREATE TABLE IF NOT EXISTS market_series (
     series_id TEXT PRIMARY KEY,
     schema_version SMALLINT NOT NULL DEFAULT 1,
@@ -1412,6 +1461,7 @@ export interface PaymentRow {
   facilitator: string | null;
   settled_at: number;
   created_at: number;
+  resource_digest?: string | null;
 }
 
 export interface PaymentsRevenueSummary {
@@ -1496,7 +1546,7 @@ export interface MarketProposalRow {
   blocked_by: string | null;
   claim_id: number | null;
   /** Explicit review queue state. */
-  review_status: "queued" | "in_review" | "approved" | "rejected" | "cancelled" | "stale" | "dependency_failed";
+  review_status: ReviewStatus;
   /** When the proposal entered the review queue. */
   queued_at: number | null;
   /** When review was claimed by a reviewer. */
@@ -1507,6 +1557,17 @@ export interface MarketProposalRow {
   reviewer: string | null;
   /** Reason for cancellation, staleness, or dependency failure. */
   failure_reason: string | null;
+}
+
+/**
+ * Look up a single proposal by its `proposal_id`.
+ * Returns `null` when the proposal is absent so callers can distinguish
+ * an absent proposal from an expired one. Same read as {@link getProposal}.
+ */
+export async function getProposalById(
+  proposalId: string,
+): Promise<Record<string, unknown> | null> {
+  return ((await getProposal(proposalId)) as unknown as Record<string, unknown> | null) ?? null;
 }
 
 /**
@@ -1680,6 +1741,44 @@ export async function markProposalDependencyFailed(proposalId: string, reason: s
   return (result.rowCount ?? 0) > 0;
 }
 
+/**
+ * Fetch a single proposal by its proposal_id.
+ */
+export async function getProposal(proposalId: string): Promise<MarketProposalRow | null> {
+  const pool = await getDb();
+  const result = await execute(pool, {
+    sql: "SELECT * FROM market_proposals WHERE proposal_id = ?",
+    args: [proposalId],
+  });
+  return (result.rows[0] as unknown as MarketProposalRow) ?? null;
+}
+
+/**
+ * Query bounded unresolved proposals and return an operator backlog triage export
+ * grouped by age and blocking reason, with private source text and signing metadata omitted.
+ */
+export async function getProposalBacklogTriage(opts: {
+  limit?: number;
+  offset?: number;
+  now?: number;
+} = {}): Promise<ProposalBacklogTriageExport> {
+  const pool = await getDb();
+  let limit = typeof opts.limit === "number" && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 50;
+  limit = Math.max(1, Math.min(200, limit));
+  let offset = typeof opts.offset === "number" && Number.isFinite(opts.offset) ? Math.trunc(opts.offset) : 0;
+  offset = Math.max(0, offset);
+
+  const sql = `SELECT * FROM market_proposals WHERE review_status IN ('queued', 'in_review') ORDER BY COALESCE(queued_at, created_at) ASC, created_at ASC LIMIT ? OFFSET ?`;
+  const result = await execute(pool, { sql, args: [limit, offset] });
+  const rows = result.rows as unknown as MarketProposalRow[];
+
+  return buildProposalBacklogTriage(rows, {
+    now: opts.now,
+    limit,
+    offset,
+  });
+}
+
 /** Link a published claim back to the proposal that produced it. */
 export async function attachProposalClaimId(proposalId: string, claimId: number): Promise<void> {
   const pool = await getDb();
@@ -1687,6 +1786,123 @@ export async function attachProposalClaimId(proposalId: string, claimId: number)
     sql: "UPDATE market_proposals SET claim_id = ? WHERE proposal_id = ?",
     args: [claimId, proposalId],
   });
+}
+
+/**
+ * Append a decision entry to `proposal_review_history`.
+ *
+ * Records accepted, rejected, superseded, and expired decisions with a stable
+ * machine-readable `reasonCode`. Internal-only fields (`actorId`, `privateNote`)
+ * are stored for operator auditability and stripped from public views.
+ */
+export async function recordProposalReviewDecision(
+  input: RecordProposalReviewDecisionInput,
+): Promise<ProposalReviewHistoryRecord> {
+  if (!input.proposalId || typeof input.proposalId !== "string") {
+    throw new Error("proposalId is required");
+  }
+  if (!isProposalReviewDecision(input.decision)) {
+    throw new Error(`Invalid proposal review decision: ${String(input.decision)}`);
+  }
+  const reasonCode: ProposalReviewReasonCode =
+    input.reasonCode ?? defaultReasonCodeForDecision(input.decision);
+  if (!isProposalReviewReasonCode(reasonCode)) {
+    throw new Error(`Invalid proposal review reason code: ${String(reasonCode)}`);
+  }
+
+  const pool = await getDb();
+  const recordedAt = input.recordedAt ?? Date.now();
+  const supersededByProposalId = input.supersededByProposalId ?? null;
+  const actorId = input.actorId ?? null;
+  const privateNote = input.privateNote ?? null;
+
+  const result = await execute(pool, {
+    sql: `INSERT INTO proposal_review_history (
+            proposal_id, decision, reason_code, recorded_at,
+            superseded_by_proposal_id, actor_id, private_note
+          ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          RETURNING id, proposal_id, decision, reason_code, recorded_at,
+                    superseded_by_proposal_id, actor_id, private_note`,
+    args: [
+      input.proposalId,
+      input.decision,
+      reasonCode,
+      recordedAt,
+      supersededByProposalId,
+      actorId,
+      privateNote,
+    ],
+  });
+
+  const row = result.rows[0] as Record<string, unknown> | undefined;
+  return {
+    id: row ? getNumber(row.id) : 0,
+    proposalId: row ? getString(row.proposal_id) : input.proposalId,
+    decision: (row ? getString(row.decision) : input.decision) as ProposalReviewDecision,
+    reasonCode: (row ? getString(row.reason_code) : reasonCode) as ProposalReviewReasonCode,
+    recordedAt: row ? getNumber(row.recorded_at) : recordedAt,
+    supersededByProposalId: row ? getNullableString(row.superseded_by_proposal_id) : supersededByProposalId,
+    actorId: row ? getNullableString(row.actor_id) : actorId,
+    privateNote: row ? getNullableString(row.private_note) : privateNote,
+  };
+}
+
+/**
+ * List proposal review history entries with optional filters and pagination.
+ *
+ * Returns full internal records; callers serving public endpoints MUST project
+ * each entry through `toPublicProposalReviewHistoryEntry`.
+ */
+export async function listProposalReviewHistory(opts: {
+  proposalId?: string | null;
+  decision?: ProposalReviewDecision | null;
+  reasonCode?: ProposalReviewReasonCode | null;
+  limit?: number;
+  offset?: number;
+} = {}): Promise<{ entries: ProposalReviewHistoryRecord[]; limit: number; offset: number }> {
+  const pool = await getDb();
+  const limit = Math.min(Math.max(1, Math.trunc(opts.limit ?? 50)), 200);
+  const offset = Math.max(0, Math.trunc(opts.offset ?? 0));
+
+  const conditions: string[] = [];
+  const args: unknown[] = [];
+
+  if (opts.proposalId) {
+    conditions.push("proposal_id = ?");
+    args.push(opts.proposalId);
+  }
+  if (opts.decision) {
+    conditions.push("decision = ?");
+    args.push(opts.decision);
+  }
+  if (opts.reasonCode) {
+    conditions.push("reason_code = ?");
+    args.push(opts.reasonCode);
+  }
+
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+  const result = await execute(pool, {
+    sql: `SELECT id, proposal_id, decision, reason_code, recorded_at,
+                 superseded_by_proposal_id, actor_id, private_note
+          FROM proposal_review_history
+          ${where}
+          ORDER BY recorded_at DESC, id DESC
+          LIMIT ? OFFSET ?`,
+    args: [...args, limit, offset],
+  });
+
+  const entries: ProposalReviewHistoryRecord[] = result.rows.map((row) => ({
+    id: getNumber(row.id),
+    proposalId: getString(row.proposal_id),
+    decision: getString(row.decision) as ProposalReviewDecision,
+    reasonCode: getString(row.reason_code) as ProposalReviewReasonCode,
+    recordedAt: getNumber(row.recorded_at),
+    supersededByProposalId: getNullableString(row.superseded_by_proposal_id),
+    actorId: getNullableString(row.actor_id),
+    privateNote: getNullableString(row.private_note),
+  }));
+
+  return { entries, limit, offset };
 }
 
 /**
@@ -1718,6 +1934,82 @@ export async function getProposalPrecision(): Promise<{
     reviewed,
     agreed,
     precisionBps: reviewed > 0 ? Math.round((agreed * 10_000) / reviewed) : null,
+  };
+}
+
+/**
+ * All valid review-queue states.
+ * Used by the review route to validate the `status` query/body parameter
+ * without coupling the validation logic to the MarketProposalRow type literal.
+ */
+export const REVIEW_STATUSES = [
+  "queued",
+  "in_review",
+  "approved",
+  "rejected",
+  "cancelled",
+  "stale",
+  "dependency_failed",
+] as const;
+
+export type ReviewStatus = (typeof REVIEW_STATUSES)[number];
+
+/**
+ * List market proposals queued for review, optionally filtered by status.
+ *
+ * Pagination parameters are clamped: limit to [1, 200] (default 50), offset
+ * to [0, ∞) (default 0). NaN values fall back to their defaults so that a
+ * caller passing a non-numeric query string still gets a valid response.
+ */
+export async function listProposalsForReview(opts: {
+  status?: ReviewStatus | null;
+  limit?: number;
+  offset?: number;
+} & ProposalExpiryOptions): Promise<{
+  proposals: Array<EnrichedProposalRow<MarketProposalRow & Record<string, unknown>>>;
+  limit: number;
+  offset: number;
+  evaluatedAtUtc: string;
+  policyRevision: string;
+}> {
+  const pool = await getDb();
+
+  const rawLimit = opts.limit;
+  const rawOffset = opts.offset;
+
+  const limit = Number.isFinite(rawLimit) && !Number.isNaN(rawLimit)
+    ? Math.max(1, Math.min(200, Math.trunc(rawLimit!)))
+    : 50;
+  const offset = Number.isFinite(rawOffset) && !Number.isNaN(rawOffset)
+    ? Math.max(0, Math.trunc(rawOffset!))
+    : 0;
+
+  let sql: string;
+  let args: unknown[];
+
+  if (opts.status != null) {
+    sql = `SELECT * FROM market_proposals WHERE review_status = $1 ORDER BY queued_at ASC LIMIT $2 OFFSET $3`;
+    args = [opts.status, limit, offset];
+  } else {
+    sql = `SELECT * FROM market_proposals ORDER BY queued_at ASC LIMIT $1 OFFSET $2`;
+    args = [limit, offset];
+  }
+
+  const result = await pool.query(sql, args);
+  const nowMs =
+    typeof opts.now === "number" && Number.isFinite(opts.now) ? Math.trunc(opts.now) : Date.now();
+  const policyRevision = resolveProposalExpiryPolicyRevision(
+    opts.policyRevision ?? process.env.PROPOSAL_EXPIRY_POLICY_REVISION,
+  );
+  const expiryOptions: ProposalExpiryOptions = { now: nowMs, reviewTtlMs: opts.reviewTtlMs, policyRevision };
+  return {
+    proposals: ((result.rows ?? []) as Array<MarketProposalRow & Record<string, unknown>>).map((row) =>
+      enrichProposalWithExpiry(row, expiryOptions),
+    ),
+    limit,
+    offset,
+    evaluatedAtUtc: toCanonicalUtc(nowMs),
+    policyRevision,
   };
 }
 
@@ -1976,6 +2268,72 @@ export async function insertPayment(e: PaymentRow): Promise<void> {
       e.settled_at,
       e.created_at,
     ],
+  });
+}
+
+export interface FulfillmentReceiptRow {
+  network: string;
+  transaction: string;
+  resource: string;
+  resourceDigest: string;
+  payer: string;
+  amountAtomic: string;
+  settledAt: number;
+  redeliveries: number;
+  lastDeliveredAt: number;
+}
+
+function toFulfillmentReceipt(row: Record<string, unknown>): FulfillmentReceiptRow {
+  return {
+    network: getString(row.network),
+    transaction: getString(row.transaction_hash),
+    resource: getString(row.resource),
+    resourceDigest: getString(row.resource_digest),
+    payer: getString(row.payer),
+    amountAtomic: String(row.amount_atomic),
+    settledAt: getNumber(row.settled_at),
+    redeliveries: getNumber(row.redeliveries),
+    lastDeliveredAt: getNumber(row.last_delivered_at),
+  };
+}
+
+export async function getFulfillmentReceipt(network: string, transaction: string): Promise<FulfillmentReceiptRow | null> {
+  const pool = await getDb();
+  const result = await execute(pool, {
+    sql: `SELECT * FROM x402_fulfillment_receipts WHERE network = ? AND transaction_hash = ? LIMIT 1`,
+    args: [network, transaction.toLowerCase()],
+  });
+  const row = result.rows[0];
+  return row ? toFulfillmentReceipt(row as Record<string, unknown>) : null;
+}
+
+/** Insert-if-absent; returns the binding that now holds and whether it is new. */
+export async function bindFulfillmentReceipt(
+  r: FulfillmentReceiptRow,
+): Promise<{ receipt: FulfillmentReceiptRow; created: boolean }> {
+  const pool = await getDb();
+  const inserted = await execute(pool, {
+    sql: `INSERT INTO x402_fulfillment_receipts (
+      network, transaction_hash, resource, resource_digest, payer, amount_atomic,
+      settled_at, redeliveries, last_delivered_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(network, transaction_hash) DO NOTHING
+    RETURNING *`,
+    args: [r.network, r.transaction.toLowerCase(), r.resource, r.resourceDigest, r.payer,
+      r.amountAtomic, r.settledAt, r.redeliveries, r.lastDeliveredAt],
+  });
+  if (inserted.rows[0]) return { receipt: toFulfillmentReceipt(inserted.rows[0] as Record<string, unknown>), created: true };
+  const existing = await getFulfillmentReceipt(r.network, r.transaction);
+  if (!existing) throw new Error("fulfillment receipt conflict without an existing row");
+  return { receipt: existing, created: false };
+}
+
+export async function noteFulfillmentRedelivery(network: string, transaction: string, at: number): Promise<void> {
+  const pool = await getDb();
+  await execute(pool, {
+    sql: `UPDATE x402_fulfillment_receipts SET redeliveries = redeliveries + 1, last_delivered_at = ?
+      WHERE network = ? AND transaction_hash = ?`,
+    args: [at, network, transaction.toLowerCase()],
   });
 }
 
@@ -2242,10 +2600,12 @@ export interface ReasoningFeedFilters {
   agentId?: string;
   stage?: string;
   limit?: number;
+  /** Keyset cursor: return only events strictly older than this (createdAt, eventId). */
+  before?: { createdAt: number; eventId: string };
 }
 
 /**
- * Chronological feed for one claim. Withheld and tombstoned events are excluded
+ * Feed for one claim, newest first (created_at DESC, event_id DESC). Withheld and tombstoned events are excluded
  * from the public read; they stay in the table as the audit trail.
  */
 export async function getReasoningFeed(filters: ReasoningFeedFilters): Promise<ReasoningEventRow[]> {
@@ -2264,12 +2624,16 @@ export async function getReasoningFeed(filters: ReasoningFeedFilters): Promise<R
     clauses.push("stage = ?");
     args.push(filters.stage);
   }
+  if (filters.before) {
+    clauses.push("(created_at < ? OR (created_at = ? AND event_id < ?))");
+    args.push(filters.before.createdAt, filters.before.createdAt, filters.before.eventId);
+  }
   const limit = typeof filters.limit === "number" && filters.limit > 0 ? Math.floor(filters.limit) : 200;
   args.push(limit);
   const result = await execute(pool, {
     sql: `SELECT * FROM agent_reasoning_events
       WHERE ${clauses.join(" AND ")}
-      ORDER BY created_at ASC, event_id ASC
+      ORDER BY created_at DESC, event_id DESC
       LIMIT ?`,
     args,
   });
@@ -2627,6 +2991,90 @@ function mapAgentRecords(
       revokedReason: row.revoked_reason == null ? undefined : getString(row.revoked_reason),
     };
   });
+}
+
+// ── Postgres-backed rate-limit store ──────────────────────────────────────────
+// Implements the same contract as the in-memory store in lib/api/rate-limit.ts.
+// The atomic INSERT ... ON CONFLICT ... RETURNING is what makes the count hold
+// across serverless instances: two concurrent requests for the same bucket
+// serialise on the row, so neither can read a stale count and both increment.
+
+/**
+ * Increment the bucket for (dimension, key, windowStart) and return the new
+ * count. `expiresAt` is epoch ms at which the row becomes garbage.
+ *
+ * The window is part of the primary key, so a request landing in a new window
+ * inserts a fresh row at count 1 rather than resetting the old one — a reset
+ * would race with a concurrent request still in the previous window.
+ */
+export async function consumeRateLimit(args: {
+  dimension: string;
+  key: string;
+  windowStart: number;
+  expiresAt: number;
+}): Promise<number> {
+  const pool = await getDb();
+  const result = await execute(pool, {
+    sql: `INSERT INTO rate_limit_buckets (dimension, bucket_key, window_start, count, expires_at)
+      VALUES (?, ?, ?, 1, ?)
+      ON CONFLICT(dimension, bucket_key, window_start) DO UPDATE SET
+        count = rate_limit_buckets.count + 1,
+        expires_at = GREATEST(rate_limit_buckets.expires_at, excluded.expires_at)
+      RETURNING count`,
+    args: [args.dimension, args.key, args.windowStart, args.expiresAt],
+  });
+  const row = result.rows[0];
+  return row ? getNumber((row as Record<string, unknown>).count) : 0;
+}
+
+/**
+ * Delete rate-limit rows whose window has closed.
+ *
+ * Safe to call at any time: a row with `expires_at <= now` belongs to a window
+ * that can no longer be presented, so deleting it cannot let a request through.
+ * Returns the number of rows deleted.
+ */
+export async function pruneExpiredRateLimits(now: number): Promise<number> {
+  const pool = await getDb();
+  const result = await pool.query(
+    "DELETE FROM rate_limit_buckets WHERE expires_at <= $1",
+    [now],
+  );
+  return result.rowCount ?? 0;
+}
+
+/**
+ * Postgres-backed `RateLimitStore`. Constructed by `lib/api/rate-limit.ts` when
+ * `RATE_LIMIT_STORE=postgres` is set; the caller is responsible for falling
+ * back to the in-memory store on any error thrown here.
+ */
+export function createPostgresRateLimitStore(): RateLimitStore {
+  // Fixed windows aligned to the window size, so every instance computes the
+  // same window_start for a given request time and shares one row.
+  const windowOf = (key: string, windowMs: number, now: number) => {
+    const windowStart = Math.floor(now / windowMs) * windowMs;
+    return { dimension: key.slice(0, key.indexOf(":")), key, windowStart, expiresAt: windowStart + windowMs };
+  };
+  return {
+    async peek(key, windowMs, now) {
+      const w = windowOf(key, windowMs, now);
+      const pool = await getDb();
+      const result = await execute(pool, {
+        sql: "SELECT count FROM rate_limit_buckets WHERE dimension = ? AND bucket_key = ? AND window_start = ?",
+        args: [w.dimension, w.key, w.windowStart],
+      });
+      const row = result.rows[0] as Record<string, unknown> | undefined;
+      return row ? { count: getNumber(row.count), windowStartedAt: w.windowStart } : null;
+    },
+    async increment(key, windowMs, now) {
+      const w = windowOf(key, windowMs, now);
+      const count = await consumeRateLimit(w);
+      return { count, windowStartedAt: w.windowStart };
+    },
+    async prune(now) {
+      return pruneExpiredRateLimits(now);
+    },
+  };
 }
 
 /** Registry listing for the agents page. Revoked agents are shown, not hidden. */

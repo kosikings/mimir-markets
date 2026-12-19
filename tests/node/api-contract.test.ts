@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { apiError, isRetryable, statusFor, type ApiErrorCode } from "../../lib/api/errors";
+import {
+  apiError,
+  isRetryable,
+  resolveReadIndexFeed,
+  statusFor,
+  upstreamUnavailableError,
+  type ApiErrorCode,
+} from "../../lib/api/errors";
+import { SCHEMA_VERSION_HEADER, validateFeedSourceMetadata } from "../../lib/api/schema";
 import {
   CLOCK_SKEW_MS,
   REQUEST_TTL_MS,
@@ -131,6 +139,131 @@ test("a validation error can name the offending field", () => {
   assert.equal(result.body.error.field, "stakeUsdc");
   assert.equal(result.body.error.code, "invalid_request");
   assert.equal(result.body.error.retryable, false);
+});
+
+// ── Upstream unavailability vs empty market feed ──────────────────────────────
+
+test("a healthy empty market feed returns 200 with live source metadata, distinct from upstream unavailability", () => {
+  const healthyEmpty = resolveReadIndexFeed<{ id: number }>({
+    ok: true,
+    items: [],
+    updatedAtMs: NOW - 5_000,
+    nowMs: NOW,
+  });
+
+  assert.equal(healthyEmpty.ok, true);
+  assert.equal(healthyEmpty.status, 200);
+  assert.equal(healthyEmpty.degraded, false);
+  assert.equal(healthyEmpty.headers[SCHEMA_VERSION_HEADER], "1");
+  assert.deepEqual(healthyEmpty.body.items, []);
+  assert.equal(healthyEmpty.body.count, 0);
+  assert.equal(healthyEmpty.body.cache.status, "live");
+  assert.equal(healthyEmpty.body.cache.stale, false);
+  assert.equal(healthyEmpty.body.cache.unavailable, false);
+  assert.equal(validateFeedSourceMetadata(healthyEmpty.body.cache).ok, true);
+});
+
+test("a failed read-index query without a verified fallback returns 503 upstream_unavailable instead of misleading empty data", () => {
+  const unavailable = resolveReadIndexFeed<{ id: number }>({
+    ok: false,
+    reason: "read_index_query_failed",
+    nowMs: NOW,
+    fallback: null,
+  });
+
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.degraded, true);
+  assert.equal(unavailable.headers["retry-after"], "30");
+  assert.equal(unavailable.headers[SCHEMA_VERSION_HEADER], "1");
+  assert.equal(unavailable.body.error.code, "upstream_unavailable");
+  assert.equal(unavailable.body.error.retryable, true);
+  assert.ok(unavailable.body.error.sourceMeta);
+  assert.equal(unavailable.body.error.sourceMeta.status, "unavailable");
+  assert.equal(unavailable.body.error.sourceMeta.unavailable, true);
+  assert.equal(unavailable.body.error.sourceMeta.stale, true);
+  assert.equal(unavailable.body.error.sourceMeta.degraded, true);
+  assert.equal(unavailable.body.error.sourceMeta.reason, "read_index_query_failed");
+  assert.equal(validateFeedSourceMetadata(unavailable.body.error.sourceMeta).ok, true);
+});
+
+test("an unverified empty fallback (updatedAtMs: null, items: []) on a failed query is rejected as 503 upstream_unavailable", () => {
+  const unverifiedEmpty = resolveReadIndexFeed<{ id: number }>({
+    ok: false,
+    reason: "read_index_unavailable",
+    nowMs: NOW,
+    fallback: {
+      items: [],
+      updatedAtMs: null,
+    },
+  });
+
+  assert.equal(unverifiedEmpty.ok, false);
+  assert.equal(unverifiedEmpty.status, 503);
+  assert.equal(unverifiedEmpty.body.error.code, "upstream_unavailable");
+  assert.equal(unverifiedEmpty.body.error.sourceMeta?.status, "unavailable");
+  assert.equal(unverifiedEmpty.body.error.sourceMeta?.unavailable, true);
+});
+
+test("a failed read-index query with a verified fallback snapshot serves stale-source metadata rather than claiming live data", () => {
+  const fallbackWithItems = resolveReadIndexFeed<{ id: number }>({
+    ok: false,
+    reason: "read_index_query_failed",
+    nowMs: NOW,
+    fallback: {
+      items: [{ id: 42 }],
+      updatedAtMs: NOW - 15_000,
+      nextCursor: null,
+    },
+  });
+
+  assert.equal(fallbackWithItems.ok, true);
+  assert.equal(fallbackWithItems.status, 200);
+  assert.equal(fallbackWithItems.degraded, true);
+  assert.deepEqual(fallbackWithItems.body.items, [{ id: 42 }]);
+  assert.equal(fallbackWithItems.body.count, 1);
+  assert.equal(fallbackWithItems.body.cache.status, "stale");
+  assert.equal(fallbackWithItems.body.cache.stale, true);
+  assert.equal(fallbackWithItems.body.cache.unavailable, false);
+  assert.equal(fallbackWithItems.body.cache.degraded, true);
+  assert.equal(fallbackWithItems.body.cache.reason, "read_index_query_failed");
+  assert.equal(validateFeedSourceMetadata(fallbackWithItems.body.cache).ok, true);
+
+  const verifiedEmptySnapshot = resolveReadIndexFeed<{ id: number }>({
+    ok: false,
+    reason: "upstream_timeout",
+    nowMs: NOW,
+    fallback: {
+      items: [],
+      updatedAtMs: NOW - 30_000,
+    },
+  });
+
+  assert.equal(verifiedEmptySnapshot.ok, true);
+  assert.equal(verifiedEmptySnapshot.status, 200);
+  assert.equal(verifiedEmptySnapshot.degraded, true);
+  assert.deepEqual(verifiedEmptySnapshot.body.items, []);
+  assert.equal(verifiedEmptySnapshot.body.cache.status, "stale");
+  assert.equal(verifiedEmptySnapshot.body.cache.stale, true);
+  assert.equal(verifiedEmptySnapshot.body.cache.reason, "upstream_timeout");
+});
+
+test("upstreamUnavailableError attaches deterministic unavailable sourceMeta without altering default apiError shapes", () => {
+  const plain = apiError("upstream_unavailable", "dependency unavailable; retry later");
+  assert.equal(plain.body.error.sourceMeta, undefined);
+
+  const detailed = upstreamUnavailableError("read-index down", {
+    source: "index",
+    reason: "read_index_not_configured",
+    nowMs: NOW,
+    retryAfterSeconds: 45,
+  });
+  assert.equal(detailed.status, 503);
+  assert.equal(detailed.headers["retry-after"], "45");
+  assert.equal(detailed.body.error.code, "upstream_unavailable");
+  assert.equal(detailed.body.error.sourceMeta?.source, "index");
+  assert.equal(detailed.body.error.sourceMeta?.status, "unavailable");
+  assert.equal(detailed.body.error.sourceMeta?.reason, "read_index_not_configured");
 });
 
 // ── Signed requests ───────────────────────────────────────────────────────────
@@ -309,82 +442,82 @@ const rule = (dimension: LimitRule["dimension"], limit: number): LimitRule => ({
   windowMs: 60_000,
 });
 
-test("requests are allowed up to the limit, then refused", () => {
+test("requests are allowed up to the limit, then refused", async () => {
   resetRateLimits();
   const rules = [rule("agent", 2)];
-  assert.equal(consume({ agentId: "a" }, rules, NOW).allowed, true);
-  assert.equal(consume({ agentId: "a" }, rules, NOW).allowed, true);
-  const third = consume({ agentId: "a" }, rules, NOW);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW)).allowed, true);
+  const third = await consume({ agentId: "a" }, rules, NOW);
   assert.equal(third.allowed, false);
   assert.equal(third.exceeded, "agent");
   assert.ok((third.retryAfterSeconds ?? 0) > 0);
 });
 
-test("the refusal names WHICH dimension was hit", () => {
+test("the refusal names WHICH dimension was hit", async () => {
   // "rate limited" alone cannot tell an agent whether to slow down or stop.
   resetRateLimits();
   const rules = [rule("ip", 100), rule("agent", 1)];
-  consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
-  const refused = consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
+  await consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
+  const refused = await consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
   assert.equal(refused.exceeded, "agent");
 });
 
-test("a refused request does not consume budget, so a burst cannot lock a key out", () => {
+test("a refused request does not consume budget, so a burst cannot lock a key out", async () => {
   resetRateLimits();
   const rules = [rule("agent", 1)];
-  consume({ agentId: "a" }, rules, NOW);
+  await consume({ agentId: "a" }, rules, NOW);
   // Ten refusals inside the window…
-  for (let i = 0; i < 10; i += 1) consume({ agentId: "a" }, rules, NOW);
+  for (let i = 0; i < 10; i += 1) await consume({ agentId: "a" }, rules, NOW);
   // …and the window still resets on schedule.
-  assert.equal(consume({ agentId: "a" }, rules, NOW + 60_001).allowed, true);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW + 60_001)).allowed, true);
 });
 
-test("buckets are independent per key", () => {
+test("buckets are independent per key", async () => {
   resetRateLimits();
   const rules = [rule("agent", 1)];
-  assert.equal(consume({ agentId: "a" }, rules, NOW).allowed, true);
-  assert.equal(consume({ agentId: "b" }, rules, NOW).allowed, true);
-  assert.equal(consume({ agentId: "a" }, rules, NOW).allowed, false);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ agentId: "b" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW)).allowed, false);
 });
 
-test("a wallet key is case-insensitive", () => {
+test("a wallet key is case-insensitive", async () => {
   resetRateLimits();
   const rules = [rule("wallet", 1)];
-  consume({ wallet: OPERATOR }, rules, NOW);
-  assert.equal(consume({ wallet: OPERATOR.toLowerCase() }, rules, NOW).allowed, false);
+  await consume({ wallet: OPERATOR }, rules, NOW);
+  assert.equal((await consume({ wallet: OPERATOR.toLowerCase() }, rules, NOW)).allowed, false);
 });
 
-test("an absent dimension is not counted, so anonymous callers do not share a bucket", () => {
+test("an absent dimension is not counted, so anonymous callers do not share a bucket", async () => {
   // Substituting a placeholder would let one anonymous caller exhaust everyone.
   resetRateLimits();
   const rules = [rule("agent", 1)];
-  assert.equal(consume({ ip: "1.1.1.1" }, rules, NOW).allowed, true);
-  assert.equal(consume({ ip: "2.2.2.2" }, rules, NOW).allowed, true);
-  assert.equal(consume({ ip: "3.3.3.3" }, rules, NOW).allowed, true);
+  assert.equal((await consume({ ip: "1.1.1.1" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ ip: "2.2.2.2" }, rules, NOW)).allowed, true);
+  assert.equal((await consume({ ip: "3.3.3.3" }, rules, NOW)).allowed, true);
 });
 
-test("the window resets", () => {
+test("the window resets", async () => {
   resetRateLimits();
   const rules = [rule("agent", 1)];
-  consume({ agentId: "a" }, rules, NOW);
-  assert.equal(consume({ agentId: "a" }, rules, NOW + 59_999).allowed, false);
-  assert.equal(consume({ agentId: "a" }, rules, NOW + 60_000).allowed, true);
+  await consume({ agentId: "a" }, rules, NOW);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW + 59_999)).allowed, false);
+  assert.equal((await consume({ agentId: "a" }, rules, NOW + 60_000)).allowed, true);
 });
 
-test("remaining reports the tightest bucket", () => {
+test("remaining reports the tightest bucket", async () => {
   resetRateLimits();
   const rules = [rule("ip", 100), rule("agent", 3)];
-  const decision = consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
+  const decision = await consume({ ip: "1.2.3.4", agentId: "a" }, rules, NOW);
   assert.equal(decision.remaining, 2);
 });
 
-test("peek does not consume", () => {
+test("peek does not consume", async () => {
   resetRateLimits();
   const rules = [rule("agent", 5)];
-  consume({ agentId: "a" }, rules, NOW);
-  const before = peek({ agentId: "a" }, rules, NOW);
-  peek({ agentId: "a" }, rules, NOW);
-  const after = peek({ agentId: "a" }, rules, NOW);
+  await consume({ agentId: "a" }, rules, NOW);
+  const before = await peek({ agentId: "a" }, rules, NOW);
+  await peek({ agentId: "a" }, rules, NOW);
+  const after = await peek({ agentId: "a" }, rules, NOW);
   assert.deepEqual(before, after);
   assert.equal(after.agent.used, 1);
   assert.equal(after.agent.limit, 5);

@@ -165,7 +165,8 @@ test("contract feedback: detects insufficient on-chain allowance and insufficien
     configuredSpender: MIMIR,
     now: NOW,
   });
-  assert.equal(lowBalance.status, "ready");
+  // #1054: an underfunded wallet cannot execute, so the permission is invalid, not ready.
+  assert.equal(lowBalance.status, "invalid");
   assert.equal(lowBalance.hasSufficientAllowance, true);
   assert.equal(lowBalance.hasSufficientBalance, false);
   assert.match(lowBalance.detail, /balance is below/i);
@@ -303,4 +304,37 @@ test("boundary: exact allowance equality and case-sensitive address verification
     now: NOW,
   });
   assert.equal(lowercasedMatch.status, "disconnected");
+});
+
+test("principal-at-risk is exposed separately from realized loss in feedback view", () => {
+  const p = makePermission();
+
+  // When principalAtRiskAtomic is supplied, it appears in the view.
+  const withOpenPrincipal = buildCopyPermissionFeedback({
+    permission: p,
+    connectedWallet: OWNER,
+    onchainAllowanceAtomic: 100n * UNIT,
+    onchainBalanceAtomic: 200n * UNIT,
+    principalAtRiskAtomic: 7n * UNIT,
+    configuredUsdc: USDC,
+    configuredSpender: MIMIR,
+    now: NOW,
+  });
+  assert.equal(withOpenPrincipal.status, "ready");
+  assert.equal(withOpenPrincipal.principalAtRiskAtomic, (7n * UNIT).toString());
+  // maxRealizedLossAtomic comes from the permission record, not a stale display-unit field.
+  assert.equal(withOpenPrincipal.maxRealizedLossAtomic, p.maxRealizedLossAtomic);
+
+  // When principalAtRiskAtomic is omitted, the field is null — not fabricated.
+  const withoutOpenPrincipal = buildCopyPermissionFeedback({
+    permission: p,
+    connectedWallet: OWNER,
+    onchainAllowanceAtomic: 100n * UNIT,
+    configuredUsdc: USDC,
+    configuredSpender: MIMIR,
+    now: NOW,
+  });
+  assert.equal(withoutOpenPrincipal.principalAtRiskAtomic, null);
+  // signedAllowanceAtomic is set from the actual spendPermission allowance.
+  assert.equal(withoutOpenPrincipal.signedAllowanceAtomic, (100n * UNIT).toString());
 });

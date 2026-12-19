@@ -40,7 +40,7 @@
 applyWorkerGeminiKey("COUNCIL_GEMINI_API_KEY");
 
 import { requireAnyLLMKey, applyWorkerGeminiKey } from "../../lib/agent-bootstrap";
-import { getClaimCount, readClaimRaw, readClaimsBatch } from "../../lib/contract";
+import { BATCH_GET_CLAIMS_MAX, batchGetClaims, getClaimCount, readClaimRaw } from "../../lib/contract";
 import { readAgentBalances } from "../../lib/agent-wallets";
 import { STELLAR_NETWORK, requireMarketContractId } from "../../lib/stellar";
 import { unitsToUsdc } from "../../lib/usdc";
@@ -74,9 +74,16 @@ import {
 } from "./philosophers";
 import { runPersonaForClaim } from "./shared/persona-runner";
 import { pruneEvidenceCache } from "./shared/evidence-cache";
-import { buyPeerReasoning } from "./shared/peer-reasoning";
+import {
+  buyPeerReasoning,
+  substantivePeerReads,
+  claimStatementDigest,
+  peerReasoningCacheKey,
+  prunePeerReasoningCache,
+} from "./shared/peer-reasoning";
 import { toClaimOnChain } from "./shared/types";
 import { parseCouncilConfig } from "./shared/config";
+import { maxAgeForCategory } from "./shared/evidence-freshness";
 import type {
   ClaimOnChain,
   PersonaRunnerContext,
@@ -242,16 +249,18 @@ async function poll(): Promise<void> {
   // Batched read: one RPC simulation per BATCH_SIZE ids instead of one per id,
   // so the per-poll cost drops from `total` to `ceil(total / BATCH_SIZE)`.
   const fetched: ClaimOnChain[] = [];
-  if (total > 0) {
-    const rawClaims = await readClaimsBatch(1, total);
-    for (const raw of rawClaims) {
+  for (let start = 1; start <= total; start += BATCH_GET_CLAIMS_MAX) {
+    const ids: number[] = [];
+    for (let id = start; id < start + BATCH_GET_CLAIMS_MAX && id <= total; id++) ids.push(id);
+    for (const raw of await batchGetClaims(ids)) {
       if (!raw) continue;
       fetched.push(toClaimOnChain(raw));
     }
   }
   const allClaims = selectJoinableClaims(fetched, now);
-  // Drop cross-cycle evidence for claims that are no longer joinable.
+  // Drop cross-cycle evidence and peer reasoning for claims that are no longer joinable.
   pruneEvidenceCache(new Set(allClaims.map((claim) => claim.id)));
+  prunePeerReasoningCache(new Set(allClaims.map((claim) => claim.id)));
   if (allClaims.length === 0) {
     console.log("[council] No joinable claims this round.");
     return;
@@ -273,7 +282,8 @@ async function poll(): Promise<void> {
     for (const claim of claims) {
       try {
         if (PEER_READS_ENABLED && PEER_READS_PER_PERSONA > 0) {
-          const reads = await buyPeerReasoning({
+          const digest = claimStatementDigest(claim);
+          const reads = substantivePeerReads(await buyPeerReasoning({
             buyer: persona,
             activePersonas: ALL_ACTIVE,
             claimId: claim.id,
@@ -281,11 +291,14 @@ async function poll(): Promise<void> {
             readsPerPersona: PEER_READS_PER_PERSONA,
             capUsdc: PEER_READ_CAP_USDC,
             delayMs: PEER_READ_DELAY_MS,
-          });
+            statementDigest: digest,
+            claim,
+          }));
           if (reads.length > 0) {
             const formattedReads = reads.map(
               (read) => `${read.sellerName}: ${read.reasoning}`,
             );
+            peerReasoning.set(peerReasoningCacheKey(claim.id, persona.slug, digest), formattedReads);
             peerReasoning.set(`${claim.id}:${persona.slug}`, formattedReads);
             const paidUsdc = reads.reduce(
               (sum, read) => sum + unitsToUsdc(BigInt(read.pricePaidUnits ?? "0")),

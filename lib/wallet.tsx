@@ -54,11 +54,72 @@ import {
   labelFor,
   shapeWalletOptions,
   subtitleFor,
+  checkWalletSigningCapability,
+  getWalletCapabilityReport,
   supportsAuthEntrySigning,
-  supportsMessageSigning,
+  type WalletCapabilityCheckResult,
+  type WalletCapabilityReport,
+  type WalletSigningMethod,
+
   type ShapedWallet,
 } from "./wallet-connectors";
+
+export {
+  checkWalletSigningCapability,
+  getWalletCapabilityReport,
+  type WalletCapabilityCheckResult,
+  type WalletCapabilityReport,
+  type WalletSigningMethod,
+};
 import { walletRowLabel } from "./wallet-aria";
+import { ObsoleteSigningIntentError, isObsoleteSigningIntentError } from "./wallet-signing-intent";
+
+export { ObsoleteSigningIntentError, isObsoleteSigningIntentError };
+import {
+  getBrowserWalletSigningCoordinator,
+  registerUncoordinatedSignTransaction,
+  type WalletSigningAccountState,
+  type WalletSigningOperationKind,
+  type WalletSigningOperationRecord,
+} from "./wallet-signing-coordinator";
+
+export type WalletSigningOperationMessageKey =
+  | "signingOperationSignTransaction"
+  | "signingOperationSignAuthEntry"
+  | "signingOperationSignMessage"
+  | "signingOperationEnableTrustline";
+
+export const WALLET_SIGNING_OPERATION_MESSAGE_KEYS: Record<
+  WalletSigningOperationKind,
+  WalletSigningOperationMessageKey
+> = {
+  sign_transaction: "signingOperationSignTransaction",
+  sign_auth_entry: "signingOperationSignAuthEntry",
+  sign_message: "signingOperationSignMessage",
+  enable_trustline: "signingOperationEnableTrustline",
+};
+
+import {
+  canResubmitPayment,
+  createUncertainSubmission,
+  reconcileUncertainSubmission as reconcileUncertainSubmissionState,
+  type CreateUncertainSubmissionParams,
+  type ReconcileUncertainSubmissionOptions,
+  type ReconciliationProbeResult,
+  type UncertainSubmissionState,
+  type UncertainSubmissionStatus,
+} from "./wallet-submission-recovery";
+
+export {
+  canResubmitPayment,
+  createUncertainSubmission,
+  reconcileUncertainSubmissionState as reconcileUncertainSubmission,
+  type CreateUncertainSubmissionParams,
+  type ReconcileUncertainSubmissionOptions,
+  type ReconciliationProbeResult,
+  type UncertainSubmissionState,
+  type UncertainSubmissionStatus,
+};
 
 /** Remembering the last wallet turns a five-row decision into one tap on return. */
 const RECENT_WALLET_KEY = "mimir-recent-wallet";
@@ -151,31 +212,119 @@ async function loadKit(): Promise<Kit> {
 
 // ── Errors ────────────────────────────────────────────────────────────────────
 
+export {
+  WalletError,
+  isRejection,
+  isTransportUnavailable,
+  sanitizeWalletMessage,
+  toWalletError,
+  type WalletErrorCode,
+} from "./wallet-errors";
+import {
+  WalletError,
+  isRejection,
+  isTransportUnavailable,
+  sanitizeWalletMessage,
+  toWalletError,
+  type WalletErrorCode,
+} from "./wallet-errors";
+
+// ── Session Revision Helpers ────────────────────────────────────────────────
+
 /**
- * The kit rejects with plain `{ code, message }` objects, not `Error`s, so a
- * `catch (e) { e.message }` at a call site reads `undefined`. Everything crossing
- * out of this module becomes a real `Error` with a message worth showing.
+ * Exact case-sensitive account identity check.
+ * Stellar strkeys are case-sensitive base32 strings; identity comparisons
+ * must never lowercase or normalize character case.
  */
-function toWalletError(cause: unknown, action: string): Error {
-  if (cause instanceof Error) return cause;
-
-  if (cause && typeof cause === "object") {
-    const kitError = cause as {
-      code?: number;
-      message?: string;
-      ext?: string;
-    };
-
-    if (typeof kitError.message === "string" && kitError.message) {
-      return new Error(kitError.message);
-    }
+export function isSameAccountIdentity(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  if (a === null || a === undefined || b === null || b === undefined) {
+    return a === b;
   }
-
-  return new Error(`Could not ${action}.`);
+  return a === b;
 }
 
-function isRejection(message: string): boolean {
-  return /reject|denied|cancel|closed the modal|user declined/i.test(message);
+/**
+ * Returns true if an account, network, or connector transition should
+ * increment the nonsecret session revision.
+ */
+export function shouldIncrementSessionRevision(
+  current: { address: string | null; walletId: string | null; network: string | null },
+  next: { address: string | null; walletId: string | null; network: string | null },
+): boolean {
+  return (
+    !isSameAccountIdentity(current.address, next.address) ||
+    current.walletId !== next.walletId ||
+    (current.network !== null && next.network !== null && current.network !== next.network)
+  );
+}
+
+// ── Intent Generation and Obsolete Result Guarding ───────────────────────────
+
+export interface SigningIntent {
+  generation: number;
+  address: string;
+}
+
+/**
+ * Returns true if the given intent matches the active session generation and address.
+ */
+export function isIntentActive(
+  intent: SigningIntent,
+  active: { generation: number; address: string | null },
+): boolean {
+  return intent.generation === active.generation && intent.address === active.address;
+}
+
+/**
+ * Asserts that the intent matches the active session generation and address.
+ * Throws ObsoleteSigningIntentError if mismatched or obsolete.
+ */
+export function assertActiveIntent(
+  intent: SigningIntent,
+  active: { generation: number; address: string | null },
+): void {
+  if (!isIntentActive(intent, active)) {
+    throw new ObsoleteSigningIntentError({
+      generation: intent.generation,
+      activeGeneration: active.generation,
+      expectedAddress: intent.address,
+      currentAddress: active.address,
+    });
+  }
+}
+
+/**
+ * Bind an existing StellarSigner to an active intent generation.
+ * Any signing call that completes after the active generation or address has changed
+ * will reject with ObsoleteSigningIntentError instead of returning a stale signature.
+ */
+export function bindIntentToSigner(
+  signer: StellarSigner,
+  intent: SigningIntent,
+  getActive: () => { generation: number; address: string | null },
+): StellarSigner {
+  return {
+    publicKey: signer.publicKey,
+    signTransaction: async (xdr, opts) => {
+      assertActiveIntent(intent, getActive());
+      const result = await signer.signTransaction(xdr, opts);
+      assertActiveIntent(intent, getActive());
+      return result;
+    },
+    ...(signer.signAuthEntry
+      ? {
+          signAuthEntry: async (entry, opts) => {
+            assertActiveIntent(intent, getActive());
+            const result = await signer.signAuthEntry!(entry, opts);
+            assertActiveIntent(intent, getActive());
+            return result;
+          },
+        }
+      : {}),
+  };
 }
 
 // ── Context ───────────────────────────────────────────────────────────────────
@@ -187,8 +336,8 @@ export interface WalletContextValue {
   isConnecting: boolean;
   connect: () => Promise<void>;
   disconnect: () => void;
-  /** "rejected" for a user-cancelled attempt, "error" otherwise, else null. */
-  error: string | null;
+  /** "rejected" for user cancellation, "unavailable" for transport failure, "error" otherwise, else null. */
+  error: WalletErrorCode | string | null;
 
   /**
    * SEP-43 transaction signing, shaped as `@stellar/stellar-sdk`'s
@@ -222,6 +371,18 @@ export interface WalletContextValue {
   /** The connected wallet cannot co-sign auth entries. */
   canSignAuthEntries: boolean;
 
+  /** Explicit signing capability report for the currently selected connector. */
+  capabilities: WalletCapabilityReport;
+
+  /**
+   * Check whether the selected connector supports the required signing method
+   * before starting a transaction. Returns a safe unsupported-method result
+   * without requesting a signature from the wallet.
+   */
+  checkTransactionCapability: (
+    requiredMethod?: WalletSigningMethod,
+  ) => WalletCapabilityCheckResult;
+
   /** Set when the wallet reports a different network than Mimir submits to. */
   networkWarning: string | null;
 
@@ -232,8 +393,142 @@ export interface WalletContextValue {
    */
   transactionState: TransactionState | null;
 
+  /**
+   * Monotonic nonsecret session revision counter.
+   * Increments whenever the connected account identity, network, or connector changes,
+   * allowing dependent balance and read hooks to invalidate their caches without
+   * leaking credentials or triggering on unrelated transaction signing intents.
+   */
+  sessionRevision: number;
+
+  /**
+   * Active uncertain-submission recovery state when a signed transaction was
+   * submitted but its on-chain outcome is unknown. Exposes the transaction
+   * hash and `canResubmit: false` so UI never prompts users to resubmit a
+   * possibly successful payment.
+   */
+  uncertainSubmission: UncertainSubmissionState | null;
+
+  /**
+   * Record an uncertain transaction submission by hash, entering the
+   * `"uncertain-submission"` lifecycle state and blocking resubmission.
+   */
+  recordUncertainSubmission: (
+    params: CreateUncertainSubmissionParams,
+  ) => UncertainSubmissionState;
+
+  /**
+   * Run one bounded reconciliation check for the active uncertain submission.
+   * Returns `null` when no uncertain submission is active.
+   */
+  reconcileUncertainSubmission: (
+    options?: ReconcileUncertainSubmissionOptions,
+  ) => Promise<UncertainSubmissionState | null>;
+
+  /** Clear the active uncertain-submission recovery state. */
+  clearUncertainSubmission: () => void;
+
+  /**
+   * Monotonic generation counter for the active signing intent and account session.
+   * Increments on account switch, disconnect, or when a new signing intent begins,
+   * binding responses to the active intent generation and preventing stale wallet results.
+   */
+  intentGeneration: number;
+
   /** Rows for the picker modal, already ordered. */
   wallets: ModalWallet[];
+
+  /**
+   * A resumable setup action the caller asked for before the wallet was
+   * ready (#769). Non-null while a trustline setup is pending; the caller's
+   * `resume()` runs exactly once after the trustline is confirmed on chain.
+   */
+  pendingTrustlineIntent: PendingTrustlineIntent | null;
+
+  /**
+   * Request a USDC trustline and resume `onReady` **only** once it is
+   * confirmed on chain. If the user leaves mid-flow, the intent is persisted
+   * to `sessionStorage` and resumed on provider mount. The classic trustline
+   * transaction is submitted independently of any Soroban staking call.
+   */
+  requestTrustlineThen: (onReady: () => void) => Promise<void>;
+
+  /** Active cross-tab signing ownership record for the connected account, if any. */
+  signingOwnership?: WalletSigningOperationRecord | null;
+
+  /** True when another tab currently owns an active signing prompt for the connected account. */
+  signingBlockedByOtherTab?: boolean;
+
+  /** Unacknowledged uncertain recovery record from an interrupted signing prompt, if any. */
+  signingRecovery?: WalletSigningOperationRecord | null;
+
+  /** Explicitly acknowledge and dismiss a pending uncertain signing recovery record. */
+  acknowledgeSigningRecovery?: (operationId?: string) => boolean;
+
+  /** Alias for {@link acknowledgeSigningRecovery}. */
+  dismissSigningRecovery?: (operationId?: string) => boolean;
+
+  /**
+   * Acknowledge any pending uncertain recovery for the connected account and invoke
+   * `retry()` as an explicit user opt-in retry.
+   */
+  retryAfterSigningRecovery?: <T>(
+    retry: () => Promise<T>,
+    operationId?: string,
+  ) => Promise<T>;
+}
+
+/**
+ * In-memory handle to a pending trustline intent. The callback is not
+ * persisted — only the fact that an intent exists and the address it belongs
+ * to are. On remount the callback is re-registered by the caller, so a reload
+ * still resumes the original intent through `onReady`.
+ */
+export interface PendingTrustlineIntent {
+  address: string;
+  resume: () => void;
+}
+
+/**
+ * `sessionStorage` key for the persisted intent. Non-sensitive: address only.
+ *
+ * Written with a namespaced prefix so it cannot collide with any other
+ * resumable-flow key another feature may add later.
+ */
+const PENDING_TRUSTLINE_KEY = "mimir.pendingTrustlineIntent.v1";
+
+function readPendingTrustline(): { address: string } | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_TRUSTLINE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { address?: unknown };
+    if (typeof parsed?.address !== "string" || parsed.address.length === 0) return null;
+    return { address: parsed.address };
+  } catch {
+    return null;
+  }
+}
+
+function writePendingTrustline(address: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(
+      PENDING_TRUSTLINE_KEY,
+      JSON.stringify({ address }),
+    );
+  } catch {
+    // sessionStorage can be disabled; the in-memory intent still works.
+  }
+}
+
+function clearPendingTrustline(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(PENDING_TRUSTLINE_KEY);
+  } catch {
+    // ignore
+  }
 }
 
 type ModalWallet = ShapedWallet & { connect: () => void };
@@ -242,6 +537,12 @@ const NO_WALLET = "Connect a Stellar wallet first.";
 
 const Ctx = createContext<WalletContextValue>({
   transactionState: null,
+  sessionRevision: 0,
+  uncertainSubmission: null,
+  recordUncertainSubmission: (params) => createUncertainSubmission(params),
+  reconcileUncertainSubmission: async () => null,
+  clearUncertainSubmission: () => {},
+  intentGeneration: 0,
   address: null,
   isConnected: false,
   isConnecting: false,
@@ -265,8 +566,19 @@ const Ctx = createContext<WalletContextValue>({
   walletName: null,
   canSignMessages: false,
   canSignAuthEntries: false,
+  capabilities: getWalletCapabilityReport(null, null),
+  checkTransactionCapability: (requiredMethod = "signTransaction") =>
+    checkWalletSigningCapability(null, requiredMethod, null),
   networkWarning: null,
   wallets: [],
+  pendingTrustlineIntent: null,
+  requestTrustlineThen: async () => {},
+  signingOwnership: null,
+  signingBlockedByOtherTab: false,
+  signingRecovery: null,
+  acknowledgeSigningRecovery: () => false,
+  dismissSigningRecovery: () => false,
+  retryAfterSigningRecovery: async (retry) => retry(),
 });
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -280,13 +592,17 @@ const Ctx = createContext<WalletContextValue>({
  * - `"stale"`: Transaction confirmed on-chain but the wallet session lost sync (e.g. reconnect).
  * - `"disconnected"`: Wallet disconnected during a pending transaction.
  * - `"dependency-failure"`: A required upstream step (e.g. trustline) failed.
+ * - `"uncertain-submission"`: Transaction was submitted, but transport/timeout left its outcome uncertain; reconcile by hash instead of resubmitting.
  */
 export type TransactionState =
   | "loading"
   | "invalid"
   | "stale"
   | "disconnected"
-  | "dependency-failure";
+  | "dependency-failure"
+  | "uncertain-submission"
+  | "rejected"
+  | "transport-unavailable";
 
 // ── Modal ─────────────────────────────────────────────────────────────────────
 
@@ -453,9 +769,11 @@ function WalletPickerModal({
             ? "Connecting to wallet — please check your wallet extension"
             : error === "rejected"
               ? "Connection rejected in wallet"
-              : error
-                ? "Could not connect. Try another wallet."
-                : ""}
+              : error === "unavailable"
+                ? "Wallet transport unavailable — please check your wallet extension or install it"
+                : error
+                  ? "Could not connect. Try another wallet."
+                  : ""}
         </div>
 
         <div className="mb-1 flex items-center justify-between">
@@ -523,7 +841,9 @@ function WalletPickerModal({
           <p role="alert" className="mt-3 text-xs text-pv-danger">
             {error === "rejected"
               ? "Connection rejected in wallet."
-              : "Could not connect. Try another wallet."}
+              : error === "unavailable"
+                ? "Wallet transport unavailable. Make sure your wallet is installed, unlocked, and connected."
+                : "Could not connect. Try another wallet."}
           </p>
         )}
       </div>
@@ -540,18 +860,51 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   const [isConnecting, setIsConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [networkWarning, setNetworkWarning] = useState<string | null>(null);
-  // Exposed through the context for lifecycle feedback UI; nothing in the
-  // provider drives it yet, so it stays `null` until a write flow sets it.
-  const [transactionState] = useState<TransactionState | null>(null);
+  // Exposed through the context for lifecycle feedback UI. Driven by active
+  // signing intents, account switches, and disconnect transitions.
+  const [transactionState, setTransactionState] = useState<TransactionState | null>(null);
+  const [sessionRevision, setSessionRevision] = useState(0);
+  const sessionRevisionRef = useRef(0);
+  const [uncertainSubmission, setUncertainSubmission] =
+    useState<UncertainSubmissionState | null>(null);
+  const uncertainSubmissionRef = useRef<UncertainSubmissionState | null>(null);
+  uncertainSubmissionRef.current = uncertainSubmission;
+  const [intentGeneration, setIntentGeneration] = useState(0);
+  const intentGenerationRef = useRef(0);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerLoading, setPickerLoading] = useState(false);
   const [options, setOptions] = useState<ShapedWallet[]>([]);
   const [recentId, setRecentId] = useState<string | null>(null);
+  const [pendingTrustlineIntent, setPendingTrustlineIntent] = useState<PendingTrustlineIntent | null>(null);
+  const [signingState, setSigningState] = useState<WalletSigningAccountState | null>(null);
 
   // Read by the signing callbacks, which must stay referentially stable so the
   // memoised `signer` does not change identity on every render.
   const addressRef = useRef<string | null>(null);
   addressRef.current = address;
+  const walletIdRef = useRef<string | null>(null);
+  walletIdRef.current = walletId;
+  const networkRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!address) {
+      setSigningState(null);
+      return;
+    }
+
+    const coordinator = getBrowserWalletSigningCoordinator();
+    const sync = () => {
+      setSigningState(coordinator.getAccountState(address));
+    };
+
+    sync();
+    return coordinator.subscribe(() => {
+      sync();
+    });
+  }, [address]);
+
+  const walletNameRef = useRef<string | null>(null);
+  walletNameRef.current = walletName;
 
   /**
    * Restore a previous session without prompting.
@@ -563,6 +916,16 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
    * kit's memory, unlike `fetchAddress`, which asks the extension.
    */
   useEffect(() => {
+    // Restore a persisted trustline intent (#769). Non-null means the caller
+    // previously asked for a trustline setup that had not finished; the UI
+    // shows the "add trustline" gate and the caller re-registers its resume
+    // callback when it mounts. No resume callback is called here: only the
+    // caller knows what the intent was for.
+    const persisted = readPendingTrustline();
+    if (persisted) {
+      setPendingTrustlineIntent({ address: persisted.address, resume: () => {} });
+    }
+
     let cancelled = false;
 
     (async () => {
@@ -585,8 +948,27 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
 
         if (cancelled || !restored) return;
 
+        const prevAddress = addressRef.current;
+        const prevWalletId = walletIdRef.current;
+        const newWalletId = kit.selectedModule.productId;
+
+        addressRef.current = restored;
+        intentGenerationRef.current += 1;
+        setIntentGeneration(intentGenerationRef.current);
+        walletIdRef.current = newWalletId;
+
+        if (
+          shouldIncrementSessionRevision(
+            { address: prevAddress, walletId: prevWalletId, network: networkRef.current },
+            { address: restored, walletId: newWalletId, network: networkRef.current },
+          )
+        ) {
+          sessionRevisionRef.current += 1;
+          setSessionRevision(sessionRevisionRef.current);
+        }
+
         setAddress(restored);
-        setWalletId(kit.selectedModule.productId);
+        setWalletId(newWalletId);
         setWalletName(kit.selectedModule.productName);
       } catch {
         // No persisted session, or nothing selected. Stay disconnected.
@@ -609,6 +991,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!address) {
       setNetworkWarning(null);
+      networkRef.current = null;
       return;
     }
 
@@ -620,6 +1003,14 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         const { networkPassphrase } = await kit.getNetwork();
 
         if (cancelled || !networkPassphrase) return;
+
+        const prevNetwork = networkRef.current;
+        networkRef.current = networkPassphrase;
+
+        if (prevNetwork !== null && prevNetwork !== networkPassphrase) {
+          sessionRevisionRef.current += 1;
+          setSessionRevision(sessionRevisionRef.current);
+        }
 
         setNetworkWarning(
           networkPassphrase === NETWORK_PASSPHRASE
@@ -636,9 +1027,52 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     };
   }, [address]);
 
+  /**
+   * Detect a wallet account switch (#922).
+   *
+   * `stellar-wallets-kit` does not push account changes: the `address` state
+   * above is only set on connect / restore / disconnect. When the user switches
+   * accounts inside Freighter (or any injected wallet), that state stays on the
+   * previous account — so any flow that signed intent for account A can silently
+   * submit against account B. This effect re-reads the kit's current address on
+   * window focus and on tab visibility restore, and calls `setAddress` only when
+   * it has actually changed. No behaviour changes for users who never switch.
+   */
+  useEffect(() => {
+    if (!address) return;
+    let cancelled = false;
+
+    const check = async () => {
+      try {
+        const kit = await loadKit();
+        const { address: current } = await kit.getAddress();
+        if (cancelled || !current || current === address) return;
+        setAddress(current);
+        setWalletId(kit.selectedModule.productId);
+        setWalletName(kit.selectedModule.productName);
+        console.info("[wallet] ACCOUNT_SWITCH_DETECTED", { from: address, to: current });
+      } catch {
+        // getAddress is a best-effort read; a failure is not an account switch.
+      }
+    };
+
+    const onFocus = () => void check();
+    const onVis = () => {
+      if (document.visibilityState === "visible") void check();
+    };
+
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [address]);
+
   // ── Signing ────────────────────────────────────────────────────────────────
 
-  const signTransaction = useCallback<SignTransaction>(
+  const executeSignTransaction = useCallback<SignTransaction>(
     async (xdr, opts) => {
       // Do not attempt to load or invoke the wallet provider after the
       // application has lost its connected wallet state.
@@ -658,8 +1092,13 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         );
       }
 
+      const myGeneration = ++intentGenerationRef.current;
+      setIntentGeneration(myGeneration);
+      const startingAddress = addressRef.current;
+      setTransactionState("loading");
+
       const kit = await loadKit();
-      const signerAddress = opts?.address ?? addressRef.current ?? undefined;
+      const signerAddress = opts?.address ?? startingAddress ?? undefined;
 
       try {
         const signed = await kit.signTransaction(xdr, {
@@ -668,16 +1107,44 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
           ...(signerAddress ? { address: signerAddress } : {}),
         });
 
+        // Ignore late results belonging to an obsolete signing intent or
+        // a superseded wallet connection.
+        if (
+          myGeneration !== intentGenerationRef.current ||
+          !addressRef.current ||
+          addressRef.current !== startingAddress
+        ) {
+          if (!addressRef.current) {
+            setTransactionState("disconnected");
+          } else {
+            setTransactionState("stale");
+          }
+          throw new ObsoleteSigningIntentError({
+            generation: myGeneration,
+            activeGeneration: intentGenerationRef.current,
+            expectedAddress: startingAddress,
+            currentAddress: addressRef.current,
+          });
+        }
+
+        setTransactionState(null);
         return {
           signedTxXdr: signed.signedTxXdr,
           signerAddress: signed.signerAddress,
         };
       } catch (cause) {
+        if (isObsoleteSigningIntentError(cause)) {
+          throw cause;
+        }
+        setTransactionState(null);
+
         const err = toWalletError(cause, "sign this transaction");
 
         if (/network|passphrase/i.test(err.message)) {
-          throw new Error(
+          throw new WalletError(
             `${err.message} — check that your wallet is set to Stellar ${STELLAR_NETWORK}.`,
+            err.code,
+            cause instanceof Error ? cause : undefined,
           );
         }
 
@@ -687,61 +1154,182 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const signTransaction = useMemo<SignTransaction>(() => {
+    const coordinated: SignTransaction = async (xdr, opts) => {
+      const activeAddress = addressRef.current;
+      if (!activeAddress) {
+        throw new Error(NO_WALLET);
+      }
+      if (opts?.submit) {
+        throw new Error(
+          "This wallet layer does not sign-and-submit; submit the signed transaction through Soroban RPC.",
+        );
+      }
+
+      const signerAddress = opts?.address ?? activeAddress;
+      const coordinator = getBrowserWalletSigningCoordinator();
+      return coordinator.runOperation(
+        { account: signerAddress, operationKind: "sign_transaction" },
+        () => executeSignTransaction(xdr, opts),
+      );
+    };
+
+    registerUncoordinatedSignTransaction(coordinated, executeSignTransaction);
+    return coordinated;
+  }, [executeSignTransaction]);
+
   const signAuthEntry = useCallback<SignAuthEntry>(
     async (authEntry, opts) => {
+      const capability = checkWalletSigningCapability(
+        walletIdRef.current,
+        "signAuthEntry",
+        walletNameRef.current,
+      );
+      if (!capability.supported) {
+        throw new Error(capability.reason);
+      }
       // An auth-entry signature must never proceed after the wallet has
       // disconnected or the provider state has been cleared.
-      if (!addressRef.current) {
+      const activeAddress = addressRef.current;
+      if (!activeAddress) {
         throw new Error(NO_WALLET);
       }
 
-      const kit = await loadKit();
-      const signerAddress =
-        opts?.address ?? addressRef.current ?? undefined;
+      const myGeneration = ++intentGenerationRef.current;
+      setIntentGeneration(myGeneration);
+      const startingAddress = activeAddress;
+      setTransactionState("loading");
+      const signerAddress = opts?.address ?? activeAddress;
+      const coordinator = getBrowserWalletSigningCoordinator();
 
-      try {
-        const signed = await kit.signAuthEntry(authEntry, {
-          networkPassphrase:
-            opts?.networkPassphrase ?? NETWORK_PASSPHRASE,
-          ...(signerAddress ? { address: signerAddress } : {}),
-        });
+      return coordinator.runOperation(
+        { account: signerAddress, operationKind: "sign_auth_entry" },
+        async () => {
+          const kit = await loadKit();
 
-        return {
-          signedAuthEntry: signed.signedAuthEntry,
-          signerAddress: signed.signerAddress,
-        };
-      } catch (cause) {
-        throw toWalletError(cause, "sign this authorization");
-      }
+          try {
+            const signed = await kit.signAuthEntry(authEntry, {
+              networkPassphrase:
+                opts?.networkPassphrase ?? NETWORK_PASSPHRASE,
+              ...(signerAddress ? { address: signerAddress } : {}),
+            });
+
+            if (
+              myGeneration !== intentGenerationRef.current ||
+              !addressRef.current ||
+              addressRef.current !== startingAddress
+            ) {
+              setTransactionState(addressRef.current ? "stale" : "disconnected");
+              throw new ObsoleteSigningIntentError({
+                generation: myGeneration,
+                activeGeneration: intentGenerationRef.current,
+                expectedAddress: startingAddress,
+                currentAddress: addressRef.current,
+              });
+            }
+
+            setTransactionState(null);
+            return {
+              signedAuthEntry: signed.signedAuthEntry,
+              signerAddress: signed.signerAddress,
+            };
+          } catch (cause) {
+            if (isObsoleteSigningIntentError(cause)) {
+              throw cause;
+            }
+            setTransactionState(null);
+            throw toWalletError(cause, "sign this authorization");
+          }
+        },
+      );
     },
     [],
   );
 
   const signMessage = useCallback(async (message: string) => {
+    const capability = checkWalletSigningCapability(
+      walletIdRef.current,
+      "signMessage",
+      walletNameRef.current,
+    );
+    if (!capability.supported) {
+      throw new Error(capability.reason);
+    }
     // Off-chain signatures are still wallet actions and must not use a stale
     // address after disconnect.
-    if (!addressRef.current) {
+    const activeAddress = addressRef.current;
+    if (!activeAddress) {
       throw new Error(NO_WALLET);
     }
 
-    const kit = await loadKit();
-    const signerAddress = addressRef.current;
+    const myGeneration = ++intentGenerationRef.current;
+    setIntentGeneration(myGeneration);
+    const startingAddress = activeAddress;
 
-    try {
-      const signed = await kit.signMessage(message, {
-        networkPassphrase: NETWORK_PASSPHRASE,
-        address: signerAddress,
-      });
+    const coordinator = getBrowserWalletSigningCoordinator();
 
-      if (!signed.signedMessage) {
-        throw new Error("The wallet returned no signature.");
-      }
+    return coordinator.runOperation(
+      { account: activeAddress, operationKind: "sign_message" },
+      async () => {
+        const kit = await loadKit();
 
-      return signed.signedMessage;
-    } catch (cause) {
-      throw toWalletError(cause, "sign this message");
-    }
+        try {
+          const signed = await kit.signMessage(message, {
+            networkPassphrase: NETWORK_PASSPHRASE,
+            address: activeAddress,
+          });
+
+          if (
+            myGeneration !== intentGenerationRef.current ||
+            !addressRef.current ||
+            addressRef.current !== startingAddress
+          ) {
+            throw new ObsoleteSigningIntentError({
+              generation: myGeneration,
+              activeGeneration: intentGenerationRef.current,
+              expectedAddress: startingAddress,
+              currentAddress: addressRef.current,
+            });
+          }
+
+          if (!signed.signedMessage) {
+            throw new Error("The wallet returned no signature.");
+          }
+
+          return signed.signedMessage;
+        } catch (cause) {
+          if (isObsoleteSigningIntentError(cause)) {
+            throw cause;
+          }
+          throw toWalletError(cause, "sign this message");
+        }
+      },
+    );
   }, []);
+
+  const acknowledgeSigningRecovery = useCallback((operationId?: string) => {
+    const currentAddress = addressRef.current;
+    if (!currentAddress) return false;
+    const cleared = getBrowserWalletSigningCoordinator().acknowledgeUncertainRecovery(
+      currentAddress,
+      operationId ? { operationId } : undefined,
+    );
+    return cleared !== null;
+  }, []);
+
+  const retryAfterSigningRecovery = useCallback(
+    async <T,>(retry: () => Promise<T>, operationId?: string): Promise<T> => {
+      const currentAddress = addressRef.current;
+      if (currentAddress) {
+        getBrowserWalletSigningCoordinator().acknowledgeUncertainRecovery(
+          currentAddress,
+          operationId ? { operationId } : undefined,
+        );
+      }
+      return retry();
+    },
+    [],
+  );
 
   /**
    * The signer handed to `lib/contract.ts`.
@@ -808,8 +1396,30 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         // should be asked, because this is the click that asked for it.
         const { address: connected } = await kit.fetchAddress();
 
+        const prevAddress = addressRef.current;
+        const prevWalletId = walletIdRef.current;
+        const newWalletId = kit.selectedModule.productId;
+
+        // Bump the intent generation so in-flight signatures from the previous
+        // account session are recognized as obsolete and rejected.
+        addressRef.current = connected;
+        intentGenerationRef.current += 1;
+        setIntentGeneration(intentGenerationRef.current);
+        setTransactionState(null);
+        walletIdRef.current = newWalletId;
+
+        if (
+          shouldIncrementSessionRevision(
+            { address: prevAddress, walletId: prevWalletId, network: networkRef.current },
+            { address: connected, walletId: newWalletId, network: networkRef.current },
+          )
+        ) {
+          sessionRevisionRef.current += 1;
+          setSessionRevision(sessionRevisionRef.current);
+        }
+
         setAddress(connected);
-        setWalletId(kit.selectedModule.productId);
+        setWalletId(newWalletId);
         setWalletName(kit.selectedModule.productName);
 
         rememberWallet(id);
@@ -817,7 +1427,7 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         setPickerOpen(false);
       } catch (cause) {
         const err = toWalletError(cause, "connect");
-        setError(isRejection(err.message) ? "rejected" : "error");
+        setError(err.code);
       } finally {
         setIsConnecting(false);
       }
@@ -832,15 +1442,33 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
   }, [refreshOptions]);
 
   const disconnect = useCallback(() => {
-    // Clear the ref synchronously before doing any asynchronous kit work.
-    // The signing callbacks read this ref directly, so this prevents a stale
+    const prevAddress = addressRef.current;
+    const prevWalletId = walletIdRef.current;
+
+    // Clear the refs synchronously before doing any asynchronous kit work.
+    // The signing callbacks read addressRef directly, so this prevents a stale
     // wallet address from being used during the disconnect transition.
     addressRef.current = null;
+    walletIdRef.current = null;
+    networkRef.current = null;
+
+    if (prevAddress !== null || prevWalletId !== null) {
+      sessionRevisionRef.current += 1;
+      setSessionRevision(sessionRevisionRef.current);
+    }
+    intentGenerationRef.current += 1;
+    setIntentGeneration(intentGenerationRef.current);
+    setTransactionState("disconnected");
+
+    walletNameRef.current = null;
 
     setAddress(null);
     setWalletId(null);
     setWalletName(null);
     setNetworkWarning(null);
+    uncertainSubmissionRef.current = null;
+    setUncertainSubmission(null);
+    setTransactionState(null);
 
     // The recent-wallet hint deliberately survives: it is what makes coming
     // back one tap. Only the session is cleared.
@@ -848,6 +1476,44 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       .then((kit) => kit.disconnect())
       .catch(() => undefined);
   }, []);
+
+  const requestTrustlineThen = useCallback(
+    async (onReady: () => void) => {
+      if (!address || !signer) {
+        throw new Error(NO_WALLET);
+      }
+
+      // Persist the intent BEFORE submitting so a crash / reload between
+      // submission and confirmation still resumes the user's original action.
+      writePendingTrustline(address);
+      setPendingTrustlineIntent({ address, resume: onReady });
+
+      // The classic trustline transaction is submitted on its own — this is
+      // deliberately NOT part of any Soroban staking call (#769).
+      const submit = await import("./stellar-trustline");
+      const submitted = await submit.submitUsdcTrustline(signer);
+      if (submitted.status === "failed") {
+        clearPendingTrustline();
+        setPendingTrustlineIntent(null);
+        throw new Error(submitted.reason);
+      }
+
+      // Confirm by re-reading the trustline until Horizon shows it. Do not
+      // resume on submission — the whole point is that "submitted" is not
+      // "ready".
+      const confirmed = await submit.awaitUsdcTrustlineConfirmation(address);
+      if (confirmed.status === "confirmed") {
+        clearPendingTrustline();
+        setPendingTrustlineIntent(null);
+        onReady();
+        return;
+      }
+      clearPendingTrustline();
+      setPendingTrustlineIntent(null);
+      throw new Error(confirmed.status === "failed" ? confirmed.reason : "Trustline confirmation did not complete.");
+    },
+    [address, signer],
+  );
 
   const wallets = useMemo<ModalWallet[]>(
     () =>
@@ -857,6 +1523,66 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
         connect: () => void connectWallet(wallet.id),
       })),
     [options, recentId, connectWallet],
+  );
+
+  const recordUncertainSubmission = useCallback(
+    (params: CreateUncertainSubmissionParams) => {
+      const next = createUncertainSubmission(params);
+      uncertainSubmissionRef.current = next;
+      setUncertainSubmission(next);
+      setTransactionState("uncertain-submission");
+      return next;
+    },
+    [],
+  );
+
+  const reconcileUncertainSubmission = useCallback(
+    async (options?: ReconcileUncertainSubmissionOptions) => {
+      const current = uncertainSubmissionRef.current;
+      if (!current) return null;
+
+      if (current.status === "uncertain" && current.attempts < current.maxAttempts) {
+        const reconciling: UncertainSubmissionState = {
+          ...current,
+          status: "reconciling",
+          canResubmit: false,
+        };
+        uncertainSubmissionRef.current = reconciling;
+        setUncertainSubmission(reconciling);
+      }
+
+      const updated = await reconcileUncertainSubmissionState(current, options);
+      uncertainSubmissionRef.current = updated;
+      setUncertainSubmission(updated);
+      setTransactionState(
+        updated.status === "uncertain" || updated.status === "reconciling"
+          ? "uncertain-submission"
+          : null,
+      );
+      return updated;
+    },
+    [],
+  );
+
+  const clearUncertainSubmission = useCallback(() => {
+    uncertainSubmissionRef.current = null;
+    setUncertainSubmission(null);
+    setTransactionState((prev) => (prev === "uncertain-submission" ? null : prev));
+  }, []);
+
+  const capabilities = useMemo(
+    () => getWalletCapabilityReport(walletId, walletName),
+    [walletId, walletName],
+  );
+
+  const checkTransactionCapability = useCallback(
+    (requiredMethod: WalletSigningMethod = "signTransaction") =>
+      checkWalletSigningCapability(
+        walletIdRef.current,
+        requiredMethod,
+        walletNameRef.current,
+      ),
+    [],
   );
 
   const value = useMemo<WalletContextValue>(
@@ -872,11 +1598,27 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       signMessage,
       signer,
       walletName,
-      canSignMessages: supportsMessageSigning(walletId),
-      canSignAuthEntries: supportsAuthEntrySigning(walletId),
+      canSignMessages: capabilities.methods.signMessage,
+      canSignAuthEntries: capabilities.methods.signAuthEntry,
+      capabilities,
+      checkTransactionCapability,
       networkWarning,
       transactionState,
+      sessionRevision,
+      uncertainSubmission,
+      recordUncertainSubmission,
+      reconcileUncertainSubmission,
+      clearUncertainSubmission,
+      intentGeneration,
       wallets,
+      pendingTrustlineIntent,
+      requestTrustlineThen,
+      signingOwnership: signingState?.activeOperation ?? null,
+      signingBlockedByOtherTab: signingState?.isBlockedByOtherTab ?? false,
+      signingRecovery: signingState?.uncertainRecovery ?? null,
+      acknowledgeSigningRecovery,
+      dismissSigningRecovery: acknowledgeSigningRecovery,
+      retryAfterSigningRecovery,
     }),
     [
       address,
@@ -890,9 +1632,22 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
       signer,
       walletName,
       walletId,
+      capabilities,
+      checkTransactionCapability,
       networkWarning,
       transactionState,
+      sessionRevision,
+      uncertainSubmission,
+      recordUncertainSubmission,
+      reconcileUncertainSubmission,
+      clearUncertainSubmission,
+      intentGeneration,
       wallets,
+      pendingTrustlineIntent,
+      requestTrustlineThen,
+      signingState,
+      acknowledgeSigningRecovery,
+      retryAfterSigningRecovery,
     ],
   );
 
@@ -914,4 +1669,37 @@ export function WalletProvider({ children }: { children: React.ReactNode }) {
 
 export function useWallet(): WalletContextValue {
   return useContext(Ctx);
+}
+
+/**
+ * Hook returning the active nonsecret wallet session revision.
+ * Dependent balance and read hooks can include this in their dependency array
+ * to automatically invalidate reads whenever the connected account, network,
+ * or connector changes.
+ */
+export function useWalletSessionRevision(): number {
+  return useWallet().sessionRevision;
+}
+
+export interface WalletSession {
+  revision: number;
+  address: string | null;
+  walletId: string | null;
+  network: string;
+}
+
+/**
+ * Hook returning a high-level representation of the active wallet session.
+ */
+export function useWalletSession(): WalletSession {
+  const { sessionRevision, address, walletName } = useWallet();
+  return useMemo(
+    () => ({
+      revision: sessionRevision,
+      address,
+      walletId: walletName,
+      network: STELLAR_NETWORK,
+    }),
+    [sessionRevision, address, walletName],
+  );
 }
